@@ -2215,6 +2215,22 @@ mod tests {
     }
 
     #[test]
+    fn a_heading_code_span_cannot_inject_markup_into_the_toc() {
+        // The body is sanitised. The sidebar is built from the heading text,
+        // and a code span keeps its literal, so this reaches the page as HTML.
+        let markdown = "# x `<script>alert(1)</script>`\n";
+        let html = build_toc_html(&toc::extract_toc(markdown));
+        assert!(
+            !html.to_ascii_lowercase().contains("<script"),
+            "the toc must not contain a script tag, got: {html}"
+        );
+        assert!(
+            html.contains("&lt;script&gt;"),
+            "the code span should survive as text, got: {html}"
+        );
+    }
+
+    #[test]
     fn build_html_wires_up_the_keyboard_layer() {
         let html = build_html("<p>Hello</p>", &[]);
         assert!(

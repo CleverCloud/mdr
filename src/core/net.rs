@@ -7,9 +7,7 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-/// Refuse anything larger than this, so a hostile document cannot make mdr
-/// download a disk image.
-const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+use super::MAX_REMOTE_IMAGE_BYTES;
 
 /// Whether a URL is one this module can fetch.
 pub fn is_remote_url(url: &str) -> bool {
@@ -68,10 +66,10 @@ fn fetch(url: &str) -> Option<String> {
     response
         .into_body()
         .into_reader()
-        .take(MAX_IMAGE_BYTES + 1)
+        .take(MAX_REMOTE_IMAGE_BYTES + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    if bytes.len() as u64 > MAX_IMAGE_BYTES || bytes.is_empty() {
+    if bytes.len() as u64 > MAX_REMOTE_IMAGE_BYTES || bytes.is_empty() {
         return None;
     }
 
