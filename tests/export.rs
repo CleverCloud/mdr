@@ -15,11 +15,10 @@ fn isolate_config<'a>(cmd: &'a mut Command, home: &Path) -> &'a mut Command {
 }
 
 fn mdr_bin() -> PathBuf {
-    let mut path = std::env::current_exe().unwrap();
-    path.pop(); // the test binary
-    path.pop(); // "deps"
-    path.push("mdr");
-    path
+    // Cargo hands the test the path it built, extension and all. Walking
+    // `current_exe` and popping `deps` is wrong when the test runs from
+    // `target/debug/build`, and on Windows, where the binary is `mdr.exe`.
+    PathBuf::from(env!("CARGO_BIN_EXE_mdr"))
 }
 
 /// Run mdr with `args` in a sandbox, feeding `stdin` to it.
