@@ -28,7 +28,7 @@ impl Watch {
     /// Used when a linked document could be read but the directory cannot be
     /// watched: the page is still shown, and a failed watch must not look like
     /// a change on every frame.
-    #[cfg(feature = "egui-backend")]
+    #[cfg(any(feature = "egui-backend", feature = "tui-backend"))]
     pub fn idle() -> Self {
         let (_tx, changes) = mpsc::channel();
         Self {
