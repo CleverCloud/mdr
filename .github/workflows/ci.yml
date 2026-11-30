@@ -42,6 +42,18 @@ jobs:
             exit 1
           fi
 
+  nix:
+    name: Nix package (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - name: Build and test the default package
+        run: nix build --no-write-lock-file --no-link --print-build-logs
+
   check:
     name: Check (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
