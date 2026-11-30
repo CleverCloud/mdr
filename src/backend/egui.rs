@@ -1543,14 +1543,7 @@ impl eframe::App for MdrApp {
         if self.watch.changes().try_recv().is_ok() {
             while self.watch.changes().try_recv().is_ok() {}
             if let Ok(content) = std::fs::read_to_string(&self.file_path) {
-                self.markdown = preprocess_mermaid_for_egui(&content);
-                self.markdown = render_simple_html(&self.markdown, &self.base_dir);
-                self.markdown = resolve_local_image_paths(&self.markdown, &self.base_dir);
-                self.toc_entries = toc::extract_toc(&self.markdown);
-                let (has_preamble, sections) = split_by_headings(&self.markdown);
-                self.has_preamble = has_preamble;
-                self.sections = sections;
-                self.caches.clear();
+                self.install_markdown(&content);
             }
         }
 
@@ -1809,8 +1802,97 @@ impl eframe::App for MdrApp {
             });
         });
 
+        // egui would open every link in the browser at the end of this frame.
+        // A relative `.md` link has to stay in mdr (#75). Taking the commands
+        // out is what stops the integration from opening them as well.
+        let urls = take_open_urls(&ctx);
+        for url in urls {
+            self.follow_link(&url, &ctx);
+        }
+
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
     }
+}
+
+impl MdrApp {
+    fn install_markdown(&mut self, content: &str) {
+        self.markdown = preprocess_mermaid_for_egui(content);
+        self.markdown = render_simple_html(&self.markdown, &self.base_dir);
+        self.markdown = resolve_local_image_paths(&self.markdown, &self.base_dir);
+        self.toc_entries = toc::extract_toc(&self.markdown);
+        let (has_preamble, sections) = split_by_headings(&self.markdown);
+        self.has_preamble = has_preamble;
+        self.sections = sections;
+        self.caches.clear();
+    }
+
+    /// Load another local Markdown file into this window.
+    fn open_document(&mut self, path: PathBuf, ctx: &egui::Context) {
+        let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+        let Ok(content) = std::fs::read_to_string(&canonical) else {
+            crate::vlog!("cannot open linked document: {}", canonical.display());
+            return;
+        };
+        self.file_path = canonical;
+        self.base_dir = crate::core::document_base_dir(&self.file_path);
+        self.watch = crate::core::watcher::watch_file(&self.file_path).unwrap_or_else(|err| {
+            crate::vlog!("cannot watch {}: {err}", self.file_path.display());
+            Watch::idle()
+        });
+        self.scroll_to_section = None;
+        // The search hits belong to the document that was just left.
+        self.search_active = false;
+        self.focus_search = false;
+        self.search_query.clear();
+        self.search_section_matches.clear();
+        self.current_match = 0;
+        self.install_markdown(&content);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+            "mdr - {}",
+            self.file_path.display()
+        )));
+    }
+
+    fn scroll_to_anchor(&mut self, fragment: &str) {
+        let Some(index) = self
+            .toc_entries
+            .iter()
+            .position(|entry| entry.anchor == fragment)
+        else {
+            return;
+        };
+        self.scroll_to_section = Some(if self.has_preamble { index + 1 } else { index });
+    }
+
+    fn follow_link(&mut self, url: &str, ctx: &egui::Context) {
+        use crate::core::links::{NavDecision, navigation_decision, open_in_system_browser};
+        match navigation_decision(url, &self.file_path) {
+            NavDecision::OpenExternally(url) => open_in_system_browser(&url),
+            NavDecision::OpenDocument(path) => self.open_document(path, ctx),
+            NavDecision::Anchor(fragment) => self.scroll_to_anchor(&fragment),
+            NavDecision::Allow | NavDecision::Block => {}
+        }
+    }
+}
+
+/// Pull link activations out of this frame's egui output.
+///
+/// What remains is handled by [`MdrApp::follow_link`]. Leaving an `OpenUrl`
+/// in the output is what made a relative Markdown link open in the browser.
+fn take_open_urls(ctx: &egui::Context) -> Vec<String> {
+    ctx.output_mut(|output| take_open_urls_from(&mut output.commands))
+}
+
+fn take_open_urls_from(commands: &mut Vec<egui::OutputCommand>) -> Vec<String> {
+    let mut urls = Vec::new();
+    commands.retain(|command| match command {
+        egui::OutputCommand::OpenUrl(open) => {
+            urls.push(open.url.clone());
+            false
+        }
+        _ => true,
+    });
+    urls
 }
 
 /// Resolve relative image paths in markdown to inline data URIs.
@@ -3468,6 +3550,43 @@ mod tests {
                 &|_| None,
             ),
             original
+        );
+    }
+
+    #[test]
+    fn a_clicked_markdown_link_is_not_left_for_the_browser() {
+        let mut commands = vec![
+            egui::OutputCommand::OpenUrl(egui::OpenUrl::same_tab("other.md")),
+            egui::OutputCommand::CopyText("keep".into()),
+        ];
+        let urls = take_open_urls_from(&mut commands);
+        assert_eq!(urls, vec!["other.md".to_string()]);
+        assert!(
+            commands
+                .iter()
+                .all(|command| !matches!(command, egui::OutputCommand::OpenUrl(_))),
+            "{commands:?}"
+        );
+        assert!(matches!(commands[0], egui::OutputCommand::CopyText(_)));
+        assert_eq!(
+            crate::core::links::navigation_decision(
+                &urls[0],
+                std::path::Path::new("/docs/page.md")
+            ),
+            crate::core::links::NavDecision::OpenDocument(std::path::PathBuf::from(
+                "/docs/other.md"
+            ))
+        );
+    }
+
+    #[test]
+    fn an_http_link_is_still_a_browser_link() {
+        assert_eq!(
+            crate::core::links::navigation_decision(
+                "https://example.com",
+                std::path::Path::new("/docs/page.md")
+            ),
+            crate::core::links::NavDecision::OpenExternally("https://example.com".into())
         );
     }
 

@@ -23,6 +23,20 @@ impl Watch {
         &self.changes
     }
 
+    /// A watch that never signals.
+    ///
+    /// Used when a linked document could be read but the directory cannot be
+    /// watched: the page is still shown, and a failed watch must not look like
+    /// a change on every frame.
+    #[cfg(feature = "egui-backend")]
+    pub fn idle() -> Self {
+        let (_tx, changes) = mpsc::channel();
+        Self {
+            changes,
+            _debouncer: None,
+        }
+    }
+
     /// A watch that never signals, for tests that need the field but no file.
     #[cfg(all(test, feature = "tui-backend"))]
     pub fn detached() -> (std::sync::mpsc::Sender<()>, Self) {
