@@ -6,6 +6,7 @@ use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder};
 use tao::window::WindowBuilder;
 use wry::WebViewBuilder;
 
+use crate::core::links::NavDecision;
 use crate::core::markdown::{github_css, parse_markdown};
 use crate::core::sanitize::sanitize_document_html;
 use crate::core::toc;
@@ -368,25 +369,7 @@ fn unescape_url_entities(src: &str) -> String {
 
 /// Decode percent-encoded URL path components as UTF-8 (e.g. %C3%A9 -> é).
 fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(high), Some(low)) = (
-                char::from(bytes[i + 1]).to_digit(16),
-                char::from(bytes[i + 2]).to_digit(16),
-            )
-        {
-            decoded.push((high * 16 + low) as u8);
-            i += 3;
-        } else {
-            decoded.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&decoded).into_owned()
+    crate::core::links::percent_decode(s)
 }
 
 /// Convert a local file to a base64 data URI string.
@@ -964,133 +947,18 @@ document.querySelector('.sidebar').addEventListener('click', function(e) {{
 
 // --- Navigation -----------------------------------------------------------
 
-/// What the window should do when the page asks to navigate to a URL.
-#[derive(Debug, PartialEq, Eq)]
-enum NavDecision {
-    /// The document mdr injected itself: let it load.
-    Allow,
-    /// A same-page `#anchor`: scroll, do not navigate.
-    Anchor(String),
-    /// Hand the URL to the system browser and keep the document on screen.
-    OpenExternally(String),
-    /// Another local Markdown file: load it in this window.
-    OpenDocument(PathBuf),
-    /// Anything else — refused, so the document can never be replaced by a
-    /// remote page the user cannot navigate back from.
-    Block,
-}
-
-/// URLs that identify the page mdr loaded itself.
-///
-/// `with_html()` hands the HTML straight to the engine, which reports the
-/// document as `about:blank` on every platform wry supports (`loadHTMLString`
-/// with a nil base URL on macOS, `load_html` on `WebKitGTK`, `NavigateToString`
-/// on `WebView2`).
-fn is_mdr_document_url(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    lower.is_empty() || lower == "about:blank" || lower == "about:srcdoc" || lower == "about:"
-}
-
+#[cfg(test)]
 fn has_scheme(url: &str) -> bool {
-    match url.find(':') {
-        None => false,
-        Some(idx) => {
-            let scheme = &url[..idx];
-            !scheme.is_empty()
-                && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-                && scheme
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-                // `foo/bar:baz` is a relative path, not a scheme.
-                && !url[..idx].contains(['/', '?', '#'])
-        }
-    }
-}
-
-fn is_markdown_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
+    crate::core::links::has_scheme(url)
 }
 
 /// Decide what to do with a navigation request, given the document on screen.
-///
-/// Pure on purpose: the effects (spawning a browser, swapping the document)
-/// live in the caller so this can be tested without a window.
 fn navigation_decision(url: &str, current_doc: &Path) -> NavDecision {
-    let url = url.trim();
-
-    // `#anchor`, possibly already resolved against the `about:blank` base URL.
-    if let Some((base, fragment)) = url.split_once('#')
-        && !fragment.is_empty()
-        && is_mdr_document_url(base)
-    {
-        return NavDecision::Anchor(fragment.to_string());
-    }
-    if is_mdr_document_url(url) {
-        return NavDecision::Allow;
-    }
-
-    let lower = url.to_ascii_lowercase();
-
-    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
-    {
-        return NavDecision::OpenExternally(url.to_string());
-    }
-
-    if lower.starts_with("file://") {
-        let rest = &url["file://".len()..];
-        // `file://localhost/x` is the same as `file:///x`.
-        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-        let path = PathBuf::from(percent_decode(
-            rest.split(['?', '#']).next().unwrap_or(rest),
-        ));
-        return if is_markdown_path(&path) {
-            NavDecision::OpenDocument(path)
-        } else {
-            NavDecision::Block
-        };
-    }
-
-    // A relative link, if the engine hands one over unresolved.
-    if !has_scheme(url) && !url.is_empty() {
-        let target = percent_decode(url.split(['?', '#']).next().unwrap_or(url));
-        let path = current_doc
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(&target);
-        if is_markdown_path(&path) {
-            return NavDecision::OpenDocument(path);
-        }
-    }
-
-    NavDecision::Block
+    crate::core::links::navigation_decision(url, current_doc)
 }
 
-/// Open a URL with the system browser.
-///
-/// No crate is pulled in for this: the platform opener is spawned directly.
-/// `Command` passes the URL as a single argument without a shell, so nothing in
-/// it can be interpreted — with the caveat that on Windows the URL travels
-/// through `cmd.exe`, whose own quoting rules are looser; only `http(s)` and
-/// `mailto` URLs, which [`navigation_decision`] alone produces, get here.
 fn open_in_system_browser(url: &str) {
-    use std::process::Command;
-
-    vlog!("opening in the system browser: {}", url);
-    let spawned = if cfg!(target_os = "macos") {
-        Command::new("open").arg(url).spawn()
-    } else if cfg!(target_os = "windows") {
-        Command::new("cmd")
-            .args(["/c", "start", ""])
-            .arg(url)
-            .spawn()
-    } else {
-        Command::new("xdg-open").arg(url).spawn()
-    };
-    if let Err(e) = spawned {
-        vlog!("could not open {}: {}", url, e);
-    }
+    crate::core::links::open_in_system_browser(url);
 }
 
 // --- Keyboard shortcuts ---------------------------------------------------
