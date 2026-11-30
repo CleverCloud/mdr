@@ -2,7 +2,8 @@ use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
 
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers, MouseEventKind,
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers, MouseButton,
+    MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -25,19 +26,32 @@ use crate::core::watcher::Watch;
 /// original text rather than on whatever the current width happens to be.
 struct WrappedText {
     source: Line<'static>,
+    /// One entry per span of `source`. `None` is ordinary text.
+    source_urls: Vec<Option<String>>,
     lines: Vec<Line<'static>>,
+    /// One entry per span of each wrapped row, aligned with `lines`.
+    line_urls: Vec<Vec<Option<String>>>,
 }
 
 impl WrappedText {
     fn new(source: Line<'static>) -> Self {
+        Self::with_links(source, Vec::new())
+    }
+
+    fn with_links(source: Line<'static>, urls: Vec<Option<String>>) -> Self {
+        let (lines, line_urls) = wrap_linked(&source, &urls, 0);
         Self {
-            lines: vec![source.clone()],
             source,
+            source_urls: urls,
+            lines,
+            line_urls,
         }
     }
 
     fn rewrap(&mut self, width: usize) {
-        self.lines = wrap_line(&self.source, width);
+        let (lines, line_urls) = wrap_linked(&self.source, &self.source_urls, width);
+        self.lines = lines;
+        self.line_urls = line_urls;
     }
 
     /// Rows this line occupies on screen once wrapped.
@@ -165,11 +179,14 @@ struct WrapToken {
     text: String,
     style: Style,
     is_space: bool,
+    /// The link this run belongs to, if the user can activate it.
+    url: Option<String>,
 }
 
-fn tokenize(line: &Line<'_>) -> Vec<WrapToken> {
+fn tokenize(line: &Line<'_>, urls: &[Option<String>]) -> Vec<WrapToken> {
     let mut tokens = Vec::new();
-    for span in &line.spans {
+    for (span_index, span) in line.spans.iter().enumerate() {
+        let url = urls.get(span_index).cloned().flatten();
         let mut chunk = String::new();
         let mut chunk_is_space = false;
         for ch in span.content.chars() {
@@ -179,6 +196,7 @@ fn tokenize(line: &Line<'_>) -> Vec<WrapToken> {
                     text: std::mem::take(&mut chunk),
                     style: span.style,
                     is_space: chunk_is_space,
+                    url: url.clone(),
                 });
             }
             chunk_is_space = is_space;
@@ -189,21 +207,46 @@ fn tokenize(line: &Line<'_>) -> Vec<WrapToken> {
                 text: chunk,
                 style: span.style,
                 is_space: chunk_is_space,
+                url,
             });
         }
     }
     tokens
 }
 
-/// Fold a styled line to `width` columns, preserving every span's style (#54).
+/// One wrapped row, with a link target for each span.
+#[derive(Default)]
+struct FoldedRow {
+    spans: Vec<Span<'static>>,
+    urls: Vec<Option<String>>,
+}
+
+/// Fold a styled line that carries no links.
 ///
-/// Folding happens on blanks where possible; a single word wider than the line
-/// is split mid-word rather than dropped. Blanks that land on a fold are
-/// discarded so continuation lines start at their indent. A `width` of 0 means
-/// "unknown width" and leaves the line untouched.
+/// The tests for #54 call this so a line with no URL keeps the same fold as
+/// before link targets were threaded through. Production folding goes through
+/// [`wrap_linked`].
+#[cfg(test)]
 fn wrap_line(line: &Line<'static>, width: usize) -> Vec<Line<'static>> {
+    wrap_linked(line, &[], width).0
+}
+
+/// Fold `line`, keeping each span's link target beside it.
+///
+/// A `width` of 0 means "unknown width" and leaves the line untouched. The
+/// returned URL rows line up with the spans of the returned lines, so a click
+/// can find the target after the fold (#75). An empty `urls` means no span is
+/// a link.
+fn wrap_linked(
+    line: &Line<'static>,
+    urls: &[Option<String>],
+    width: usize,
+) -> (Vec<Line<'static>>, Vec<Vec<Option<String>>>) {
+    let mut urls = urls.to_vec();
+    urls.resize(line.spans.len(), None);
+
     if width == 0 || line.width() <= width {
-        return vec![line.clone()];
+        return (vec![line.clone()], vec![urls]);
     }
 
     let prefix = continuation_prefix(line);
@@ -215,11 +258,11 @@ fn wrap_line(line: &Line<'static>, width: usize) -> Vec<Line<'static>> {
         (prefix, prefix_width)
     };
 
-    let mut folded: Vec<Vec<Span<'static>>> = Vec::new();
-    let mut current: Vec<Span<'static>> = Vec::new();
+    let mut folded: Vec<FoldedRow> = Vec::new();
+    let mut current = FoldedRow::default();
     let mut current_width = 0usize;
 
-    for token in tokenize(line) {
+    for token in tokenize(line, &urls) {
         let mut remaining: &str = &token.text;
         loop {
             let limit = if folded.is_empty() {
@@ -232,17 +275,23 @@ fn wrap_line(line: &Line<'static>, width: usize) -> Vec<Line<'static>> {
                 // Blanks never open a continuation line (the leading indent of
                 // the very first line is text, not a fold artefact), and never
                 // overflow one.
-                let opens_a_fold = current.is_empty() && !folded.is_empty();
+                let opens_a_fold = current.spans.is_empty() && !folded.is_empty();
                 if !opens_a_fold && current_width + str_width(remaining) <= limit {
                     current_width += str_width(remaining);
-                    current.push(Span::styled(remaining.to_string(), token.style));
+                    current
+                        .spans
+                        .push(Span::styled(remaining.to_string(), token.style));
+                    current.urls.push(token.url.clone());
                 }
                 break;
             }
 
             let token_width = str_width(remaining);
             if current_width + token_width <= limit {
-                current.push(Span::styled(remaining.to_string(), token.style));
+                current
+                    .spans
+                    .push(Span::styled(remaining.to_string(), token.style));
+                current.urls.push(token.url.clone());
                 current_width += token_width;
                 break;
             }
@@ -266,7 +315,10 @@ fn wrap_line(line: &Line<'static>, width: usize) -> Vec<Line<'static>> {
             } else {
                 (head, tail)
             };
-            current.push(Span::styled(head.to_string(), token.style));
+            current
+                .spans
+                .push(Span::styled(head.to_string(), token.style));
+            current.urls.push(token.url.clone());
             folded.push(std::mem::take(&mut current));
             current_width = 0;
             remaining = tail;
@@ -276,24 +328,24 @@ fn wrap_line(line: &Line<'static>, width: usize) -> Vec<Line<'static>> {
         }
     }
 
-    if !current.is_empty() || folded.is_empty() {
+    if !current.spans.is_empty() || folded.is_empty() {
         folded.push(current);
     }
 
-    folded
-        .into_iter()
-        .enumerate()
-        .map(|(i, spans)| {
-            if i == 0 || prefix_width == 0 {
-                Line::from(spans)
-            } else {
-                let mut with_prefix = Vec::with_capacity(spans.len() + 1);
-                with_prefix.push(prefix.clone());
-                with_prefix.extend(spans);
-                Line::from(with_prefix)
-            }
-        })
-        .collect()
+    let rows = folded.into_iter().enumerate().map(|(i, row)| {
+        if i == 0 || prefix_width == 0 {
+            (Line::from(row.spans), row.urls)
+        } else {
+            let mut spans = Vec::with_capacity(row.spans.len() + 1);
+            let mut row_urls = Vec::with_capacity(row.urls.len() + 1);
+            spans.push(prefix.clone());
+            row_urls.push(None);
+            spans.extend(row.spans);
+            row_urls.extend(row.urls);
+            (Line::from(spans), row_urls)
+        }
+    });
+    rows.unzip()
 }
 
 /// Point stdin back at the terminal when the document arrived through a pipe.
@@ -409,6 +461,7 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         picker: None,
         picker_queried: false,
         content_width: 0,
+        viewport: ContentViewport::default(),
         scroll_offset: 0,
         toc_selected: 0,
         focus_toc: false,
@@ -461,6 +514,18 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     MouseEventKind::ScrollUp => {
                         app.scroll_offset = app.scroll_offset.saturating_sub(3);
+                    }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        let hit = content_cell(
+                            mouse.column,
+                            mouse.row,
+                            app.viewport.area,
+                            app.viewport.scroll,
+                        )
+                        .and_then(|(row, column)| link_under(&app.rendered, row, column));
+                        if let Some(url) = hit {
+                            follow_link(&mut app, &url);
+                        }
                     }
                     _ => {}
                 }
@@ -618,6 +683,9 @@ struct TuiApp {
     /// Width the text is currently wrapped to, in columns. 0 until the first
     /// frame tells us how wide the content panel really is.
     content_width: usize,
+    /// Where the document was drawn on the last frame, and which document row
+    /// sat at the top of that pane. A click is mapped through it.
+    viewport: ContentViewport,
     scroll_offset: usize,
     toc_selected: usize,
     focus_toc: bool,
@@ -758,6 +826,10 @@ fn ui(f: &mut Frame, app: &mut TuiApp) {
     let total_rows = total_content_rows(&app.rendered);
     let max_scroll = total_rows.saturating_sub(content_height);
     let scroll = app.scroll_offset.min(max_scroll);
+    app.viewport = ContentViewport {
+        area: inner_area,
+        scroll,
+    };
 
     // Draw the border block first
     let scroll_info = format!(" {}/{} ", scroll + 1, total_rows.max(1));
@@ -981,6 +1053,104 @@ fn find_heading_row(
     None
 }
 
+/// Where the document pane was drawn, so a mouse cell can be turned back into
+/// a document position.
+#[derive(Clone, Copy, Default)]
+struct ContentViewport {
+    area: Rect,
+    /// Document row drawn at the top of `area`.
+    scroll: usize,
+}
+
+/// The document row and column under a terminal cell, when that cell is inside
+/// the content pane.
+fn content_cell(column: u16, row: u16, area: Rect, scroll: usize) -> Option<(usize, usize)> {
+    if area.width == 0 || area.height == 0 || column < area.x || row < area.y {
+        return None;
+    }
+    let col = usize::from(column - area.x);
+    let y = usize::from(row - area.y);
+    if col >= usize::from(area.width) || y >= usize::from(area.height) {
+        return None;
+    }
+    Some((scroll + y, col))
+}
+
+/// The link target drawn at `row`/`column` of the document, if that cell is a link.
+fn link_under(elements: &[ContentElement], row: usize, column: usize) -> Option<String> {
+    let mut y = 0usize;
+    for element in elements {
+        let height = element.row_height();
+        if row < y + height {
+            let within = row - y;
+            let (line, urls) = match element {
+                ContentElement::TextLine(text) | ContentElement::ImagePlaceholder(text) => {
+                    (text.lines.get(within)?, text.line_urls.get(within)?)
+                }
+                ContentElement::Image { .. } => return None,
+            };
+            let mut x = 0usize;
+            for (span, url) in line.spans.iter().zip(urls.iter()) {
+                let width = span.width();
+                if column < x + width {
+                    return url.clone();
+                }
+                x += width;
+            }
+            return None;
+        }
+        y += height;
+    }
+    None
+}
+
+/// The row a `#fragment` should scroll to, using the same anchors as the TOC.
+fn row_for_anchor(elements: &[ContentElement], toc: &[TocEntry], fragment: &str) -> Option<usize> {
+    let index = toc.iter().position(|entry| entry.anchor == fragment)?;
+    find_heading_row(elements, toc, index)
+}
+
+fn follow_link(app: &mut TuiApp, url: &str) {
+    use crate::core::links::{NavDecision, navigation_decision, open_in_system_browser};
+    match navigation_decision(url, &app.file_path) {
+        NavDecision::OpenExternally(url) => open_in_system_browser(&url),
+        NavDecision::OpenDocument(path) => open_linked_document(app, path),
+        NavDecision::Anchor(fragment) => {
+            if let Some(row) = row_for_anchor(&app.rendered, &app.toc_entries, &fragment) {
+                app.scroll_offset = row;
+                app.focus_toc = false;
+            }
+        }
+        NavDecision::Allow | NavDecision::Block => {}
+    }
+}
+
+fn open_linked_document(app: &mut TuiApp, path: PathBuf) {
+    let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+    let Ok(content) = std::fs::read_to_string(&canonical) else {
+        crate::vlog!("cannot open linked document: {}", canonical.display());
+        return;
+    };
+    app.file_path = canonical;
+    app.watch = crate::core::watcher::watch_file(&app.file_path).unwrap_or_else(|err| {
+        crate::vlog!("cannot watch {}: {err}", app.file_path.display());
+        Watch::idle()
+    });
+    app.toc_entries = toc::extract_toc(&content);
+    app.scroll_offset = 0;
+    app.toc_selected = 0;
+    app.focus_toc = false;
+    app.search_mode = false;
+    app.search_query.clear();
+    app.search_matches.clear();
+    app.current_match_idx = 0;
+    if document_needs_picker(&content) {
+        ensure_picker(app);
+    }
+    app.content = content;
+    rebuild_rendered(app);
+}
+
 /// Build content elements from markdown, loading images where possible.
 fn build_content_elements(
     content: &str,
@@ -998,8 +1168,10 @@ fn build_content_elements(
     let mut elements = Vec::new();
     for item in text_lines {
         match item {
-            ParsedLine::Text(line) => {
-                elements.push(ContentElement::TextLine(WrappedText::new(line)));
+            ParsedLine::Text(text) => {
+                elements.push(ContentElement::TextLine(WrappedText::with_links(
+                    text.line, text.urls,
+                )));
             }
             ParsedLine::MermaidRef { source } => {
                 // Try to render mermaid diagram as an image
@@ -1253,9 +1425,22 @@ fn load_image_from_http(url: &str) -> Result<image::DynamicImage, Box<dyn std::e
     Ok(img)
 }
 
+/// A rendered line and the link target of each of its spans.
+struct TextLine {
+    line: Line<'static>,
+    urls: Vec<Option<String>>,
+}
+
+impl TextLine {
+    fn plain(line: Line<'static>) -> Self {
+        let urls = vec![None; line.spans.len()];
+        Self { line, urls }
+    }
+}
+
 /// Intermediate representation for parsed markdown lines.
 enum ParsedLine {
-    Text(Line<'static>),
+    Text(TextLine),
     ImageRef {
         alt: String,
         url: String,
@@ -1599,10 +1784,27 @@ impl MdRenderer {
         }
     }
 
-    fn push(&mut self, ctx: BlockCtx, mut spans: Vec<Span<'static>>) {
-        let mut line = ctx.prefix();
+    fn push(&mut self, ctx: BlockCtx, spans: Vec<Span<'static>>) {
+        let urls = vec![None; spans.len()];
+        self.push_linked(ctx, spans, urls);
+    }
+
+    fn push_linked(
+        &mut self,
+        ctx: BlockCtx,
+        mut spans: Vec<Span<'static>>,
+        mut urls: Vec<Option<String>>,
+    ) {
+        let prefix = ctx.prefix();
+        let mut line_urls = vec![None; prefix.len()];
+        urls.resize(spans.len(), None);
+        line_urls.append(&mut urls);
+        let mut line = prefix;
         line.append(&mut spans);
-        self.out.push(ParsedLine::Text(Line::from(line)));
+        self.out.push(ParsedLine::Text(TextLine {
+            line: Line::from(line),
+            urls: line_urls,
+        }));
     }
 
     fn blank(&mut self) {
@@ -1615,12 +1817,15 @@ impl MdRenderer {
         if self.out.is_empty() {
             return;
         }
-        self.out.push(ParsedLine::Text(Line::from("")));
+        self.out
+            .push(ParsedLine::Text(TextLine::plain(Line::from(""))));
     }
 
     fn plain_last(&self) -> Option<String> {
         match self.out.last() {
-            Some(ParsedLine::Text(l)) => Some(l.spans.iter().map(|s| s.content.as_ref()).collect()),
+            Some(ParsedLine::Text(text)) => {
+                Some(text.line.spans.iter().map(|s| s.content.as_ref()).collect())
+            }
             _ => None,
         }
     }
@@ -1642,11 +1847,11 @@ impl MdRenderer {
 
             NodeValue::Heading(h) => {
                 let text: String = inline_text(node);
-                let spans = inlines(node, heading_style(h.level));
+                let (spans, urls) = inlines(node, heading_style(h.level));
                 if h.level <= 2 {
                     self.blank();
                 }
-                self.push(ctx, spans);
+                self.push_linked(ctx, spans, urls);
                 if let Some(rule) = heading_rule(h.level, &text) {
                     self.push(ctx, vec![rule]);
                 }
@@ -1660,7 +1865,8 @@ impl MdRenderer {
                     self.out.push(image);
                     return;
                 }
-                self.push(ctx, inlines(node, Style::default()));
+                let (spans, urls) = inlines(node, Style::default());
+                self.push_linked(ctx, spans, urls);
                 if !ctx.tight {
                     self.blank();
                 }
@@ -1783,19 +1989,28 @@ impl MdRenderer {
         self.children(node, ctx.indented(marker.chars().count()));
         // The marker replaces the indent of the item's first line, so a wrapped
         // continuation lines up under the text (see `continuation_prefix`).
-        if let Some(ParsedLine::Text(line)) = self.out.get_mut(before) {
+        if let Some(ParsedLine::Text(text)) = self.out.get_mut(before) {
             let indent = ctx.indent;
-            let mut spans = std::mem::take(&mut line.spans);
+            let mut spans = std::mem::take(&mut text.line.spans);
+            let mut urls = std::mem::take(&mut text.urls);
             if !spans.is_empty() && spans[0].content.chars().all(|c| c == ' ') {
                 spans.remove(0);
+                if !urls.is_empty() {
+                    urls.remove(0);
+                }
             }
             let mut prefixed = Vec::new();
+            let mut prefixed_urls = Vec::new();
             if indent > 0 {
                 prefixed.push(Span::raw(" ".repeat(indent)));
+                prefixed_urls.push(None);
             }
             prefixed.push(Span::styled(marker, Style::default().fg(Color::Cyan)));
+            prefixed_urls.push(None);
             prefixed.append(&mut spans);
-            *line = Line::from(prefixed);
+            prefixed_urls.append(&mut urls);
+            text.line = Line::from(prefixed);
+            text.urls = prefixed_urls;
         }
     }
 
@@ -1808,13 +2023,16 @@ impl MdRenderer {
         use comrak::nodes::NodeValue;
 
         // First pass: render every cell, and measure the columns (#59).
-        let mut rows: Vec<(bool, Vec<Vec<Span<'static>>>)> = Vec::new();
+        // Spans and their link targets travel together; a named alias keeps
+        // the row type under clippy's complexity limit.
+        type Cell = (Vec<Span<'static>>, Vec<Option<String>>);
+        let mut rows: Vec<(bool, Vec<Cell>)> = Vec::new();
         for row in node.children() {
             let is_header = match &row.data.borrow().value {
                 NodeValue::TableRow(meta) => meta.header,
                 _ => continue,
             };
-            let cells: Vec<Vec<Span<'static>>> = row
+            let cells: Vec<Cell> = row
                 .children()
                 .map(|cell| {
                     let style = if is_header {
@@ -1834,7 +2052,7 @@ impl MdRenderer {
         let columns = rows.iter().map(|(_, c)| c.len()).max().unwrap_or(0);
         let mut widths = vec![0usize; columns];
         for (_, cells) in &rows {
-            for (i, cell) in cells.iter().enumerate() {
+            for (i, (cell, _)) in cells.iter().enumerate() {
                 let w: usize = cell.iter().map(ratatui::prelude::Span::width).sum();
                 widths[i] = widths[i].max(w);
             }
@@ -1843,12 +2061,14 @@ impl MdRenderer {
         let sep = Style::default().fg(Color::DarkGray);
         for (index, (is_header, cells)) in rows.iter().enumerate() {
             let mut line: Vec<Span<'static>> = Vec::new();
+            let mut line_urls: Vec<Option<String>> = Vec::new();
             for (col, width) in widths.iter().enumerate() {
                 if col > 0 {
                     line.push(Span::styled(" │ ", sep));
+                    line_urls.push(None);
                 }
-                let empty = Vec::new();
-                let cell = cells.get(col).unwrap_or(&empty);
+                let empty = (Vec::new(), Vec::new());
+                let (cell, cell_urls) = cells.get(col).unwrap_or(&empty);
                 let used: usize = cell.iter().map(ratatui::prelude::Span::width).sum();
                 let pad = width.saturating_sub(used);
                 let align = alignments
@@ -1862,13 +2082,16 @@ impl MdRenderer {
                 };
                 if left > 0 {
                     line.push(Span::raw(" ".repeat(left)));
+                    line_urls.push(None);
                 }
                 line.extend(cell.iter().cloned());
+                line_urls.extend(cell_urls.iter().cloned());
                 if right > 0 {
                     line.push(Span::raw(" ".repeat(right)));
+                    line_urls.push(None);
                 }
             }
-            self.push(ctx, line);
+            self.push_linked(ctx, line, line_urls);
 
             if *is_header || (index == 0 && rows.len() > 1) {
                 let rule: Vec<Span<'static>> = (0..columns)
@@ -1905,8 +2128,13 @@ impl MdRenderer {
                         format!("[{name}] "),
                         Style::default().fg(Color::Yellow).bold(),
                     )];
-                    spans.extend(first.spans);
-                    self.out.push(ParsedLine::Text(Line::from(spans)));
+                    let mut urls = vec![None];
+                    spans.extend(first.line.spans);
+                    urls.extend(first.urls);
+                    self.out.push(ParsedLine::Text(TextLine {
+                        line: Line::from(spans),
+                        urls,
+                    }));
                 }
                 self.out.extend(body);
             }
@@ -1984,32 +2212,65 @@ fn inline_text<'a>(node: &'a AstNode<'a>) -> String {
 }
 
 /// Render the inline children of `node` as styled spans.
-fn inlines<'a>(node: &'a AstNode<'a>, base: Style) -> Vec<Span<'static>> {
+///
+/// The second vector lines up with the spans. A `Some` is the URL a click on
+/// that span activates.
+fn inlines<'a>(node: &'a AstNode<'a>, base: Style) -> (Vec<Span<'static>>, Vec<Option<String>>) {
     let mut spans = Vec::new();
+    let mut urls = Vec::new();
     for child in node.children() {
-        inline_into(child, base, &mut spans);
+        inline_into(child, base, &mut spans, &mut urls);
     }
     if spans.is_empty() {
         spans.push(Span::styled(String::new(), base));
+        urls.push(None);
     }
-    spans
+    (spans, urls)
 }
 
-fn inline_into<'a>(node: &'a AstNode<'a>, style: Style, out: &mut Vec<Span<'static>>) {
+fn emit(
+    out: &mut Vec<Span<'static>>,
+    urls: &mut Vec<Option<String>>,
+    span: Span<'static>,
+    url: Option<String>,
+) {
+    out.push(span);
+    urls.push(url);
+}
+
+fn inline_into<'a>(
+    node: &'a AstNode<'a>,
+    style: Style,
+    out: &mut Vec<Span<'static>>,
+    urls: &mut Vec<Option<String>>,
+) {
     use comrak::nodes::NodeValue;
     let value = node.data.borrow().value.clone();
     match value {
-        NodeValue::Text(text) => out.push(Span::styled(text.to_string(), style)),
-        NodeValue::Code(code) => out.push(Span::styled(
-            code.literal,
-            style.fg(Color::Green).bg(Color::Rgb(40, 40, 40)),
-        )),
-        NodeValue::Emph(_) => descend(node, style.italic(), out),
-        NodeValue::Strong(_) => descend(node, style.bold(), out),
-        NodeValue::Strikethrough(_) => descend(node, style.crossed_out(), out),
-        NodeValue::Underline => descend(node, style.underlined(), out),
-        NodeValue::SoftBreak | NodeValue::LineBreak => out.push(Span::styled(" ", style)),
-        NodeValue::Link(_) => descend(node, style.fg(Color::Blue).underlined(), out),
+        NodeValue::Text(text) => emit(out, urls, Span::styled(text.to_string(), style), None),
+        NodeValue::Code(code) => emit(
+            out,
+            urls,
+            Span::styled(
+                code.literal,
+                style.fg(Color::Green).bg(Color::Rgb(40, 40, 40)),
+            ),
+            None,
+        ),
+        NodeValue::Emph(_) => descend(node, style.italic(), out, urls),
+        NodeValue::Strong(_) => descend(node, style.bold(), out, urls),
+        NodeValue::Strikethrough(_) => descend(node, style.crossed_out(), out, urls),
+        NodeValue::Underline => descend(node, style.underlined(), out, urls),
+        NodeValue::SoftBreak | NodeValue::LineBreak => {
+            emit(out, urls, Span::styled(" ", style), None);
+        }
+        NodeValue::Link(link) => {
+            let start = out.len();
+            descend(node, style.fg(Color::Blue).underlined(), out, urls);
+            for slot in &mut urls[start..] {
+                *slot = Some(link.url.clone());
+            }
+        }
         NodeValue::Image(link) => {
             // An image sharing a paragraph with text cannot be drawn as pixels,
             // so it is named instead of dropped.
@@ -2019,26 +2280,40 @@ fn inline_into<'a>(node: &'a AstNode<'a>, style: Style, out: &mut Vec<Span<'stat
             } else {
                 alt
             };
-            out.push(Span::styled(
-                format!("[{label}]"),
-                style.fg(Color::Magenta).italic(),
-            ));
+            emit(
+                out,
+                urls,
+                Span::styled(format!("[{label}]"), style.fg(Color::Magenta).italic()),
+                None,
+            );
         }
-        NodeValue::FootnoteReference(fr) => out.push(Span::styled(
-            format!("[{}]", fr.name),
-            style.fg(Color::Yellow),
-        )),
+        NodeValue::FootnoteReference(fr) => emit(
+            out,
+            urls,
+            Span::styled(format!("[{}]", fr.name), style.fg(Color::Yellow)),
+            None,
+        ),
         NodeValue::HtmlInline(html) => {
-            out.push(Span::styled(html, style.fg(Color::DarkGray)));
+            emit(
+                out,
+                urls,
+                Span::styled(html, style.fg(Color::DarkGray)),
+                None,
+            );
         }
-        NodeValue::Escaped => descend(node, style, out),
-        _ => descend(node, style, out),
+        NodeValue::Escaped => descend(node, style, out, urls),
+        _ => descend(node, style, out, urls),
     }
 }
 
-fn descend<'a>(node: &'a AstNode<'a>, style: Style, out: &mut Vec<Span<'static>>) {
+fn descend<'a>(
+    node: &'a AstNode<'a>,
+    style: Style,
+    out: &mut Vec<Span<'static>>,
+    urls: &mut Vec<Option<String>>,
+) {
     for child in node.children() {
-        inline_into(child, style, out);
+        inline_into(child, style, out, urls);
     }
 }
 
@@ -2081,6 +2356,7 @@ mod tests {
             picker: None,
             picker_queried: true,
             content_width: 0,
+            viewport: ContentViewport::default(),
             scroll_offset: 0,
             toc_selected: 0,
             focus_toc: false,
@@ -2300,7 +2576,7 @@ mod tests {
         // Should NOT have green code lines for mermaid content
         let has_green_code = items.iter().any(|item| {
             if let ParsedLine::Text(line) = item {
-                let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                let text: String = line.line.spans.iter().map(|s| s.content.as_ref()).collect();
                 text.contains("│ graph LR") || text.contains("│   A-->B")
             } else {
                 false
@@ -2328,7 +2604,7 @@ mod tests {
         // Should have regular code text
         let has_code_text = items.iter().any(|item| {
             if let ParsedLine::Text(line) = item {
-                let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                let text: String = line.line.spans.iter().map(|s| s.content.as_ref()).collect();
                 text.contains("│ fn main()")
             } else {
                 false
@@ -2602,6 +2878,170 @@ mod tests {
             .any(|e| matches!(e, ContentElement::TextLine(_)));
         assert!(has_text, "Mermaid fallback should produce text lines");
     }
+
+    /// The text of one wrapped row, so a column in a test is a character index.
+    fn row_text(elements: &[ContentElement], row: usize) -> String {
+        let mut y = 0usize;
+        for element in elements {
+            let height = element.row_height();
+            if row < y + height {
+                let within = row - y;
+                let (ContentElement::TextLine(text) | ContentElement::ImagePlaceholder(text)) =
+                    element
+                else {
+                    return String::new();
+                };
+                return text
+                    .lines
+                    .get(within)
+                    .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+                    .unwrap_or_default();
+            }
+            y += height;
+        }
+        String::new()
+    }
+
+    /// A click on the link text returns its target. The words and the space
+    /// around it do not (#75).
+    #[test]
+    fn a_click_on_link_text_returns_its_target() {
+        let elements = build_content_elements(
+            "See [the other page](other.md) for more.\n",
+            &PathBuf::from("docs/t.md"),
+            &None,
+        );
+        let first = row_text(&elements, 0);
+        assert!(
+            first.starts_with("See "),
+            "a document must not open on a blank row: {first:?}"
+        );
+
+        assert_eq!(link_under(&elements, 0, 0), None, "See");
+        let link_at = first.find("the other page").expect("link text");
+        assert_eq!(&first[link_at - 1..link_at], " ");
+        assert_eq!(
+            link_under(&elements, 0, link_at - 1),
+            None,
+            "the space before the link"
+        );
+        let other_at = first.find("other").expect("other");
+        assert_eq!(
+            link_under(&elements, 0, other_at).as_deref(),
+            Some("other.md")
+        );
+    }
+
+    /// Folding a link must not drop its target: both halves stay clickable,
+    /// and the blank line after the paragraph stays a blank line (#75).
+    #[test]
+    fn a_wrapped_link_is_clickable_on_both_rows() {
+        let mut elements = build_content_elements(
+            "[abcdefghij](notes/other.md)\n\nend\n",
+            &PathBuf::from("docs/t.md"),
+            &None,
+        );
+        assert!(
+            row_text(&elements, 0).starts_with("abcdefghij"),
+            "a paragraph must not be preceded by a blank row: {:?}",
+            row_text(&elements, 0)
+        );
+
+        rewrap_elements(&mut elements, 6);
+
+        let top = row_text(&elements, 0);
+        assert!(top.starts_with("abcdef"), "{top:?}");
+        assert_eq!(
+            link_under(&elements, 0, 0).as_deref(),
+            Some("notes/other.md")
+        );
+        assert_eq!(
+            link_under(&elements, 1, 0).as_deref(),
+            Some("notes/other.md")
+        );
+
+        let blank_at = elements[0].row_height();
+        assert!(
+            row_text(&elements, blank_at).trim().is_empty(),
+            "the blank after a paragraph must survive the wrap: {:?}",
+            row_text(&elements, blank_at)
+        );
+        assert_eq!(link_under(&elements, blank_at, 0), None);
+    }
+
+    /// `https` leaves the document and goes to the system browser. The test
+    /// stops at the decision: spawning `open` is not part of it (#75).
+    #[test]
+    fn an_https_link_is_opened_externally() {
+        use crate::core::links::{NavDecision, navigation_decision};
+
+        let elements = build_content_elements(
+            "Read [the docs](https://example.com/mdr).\n",
+            &PathBuf::from("t.md"),
+            &None,
+        );
+        let row = row_text(&elements, 0);
+        let at = row.find("docs").expect("docs");
+        let url = link_under(&elements, 0, at).expect("url");
+        assert_eq!(
+            navigation_decision(&url, std::path::Path::new("t.md")),
+            NavDecision::OpenExternally("https://example.com/mdr".to_string())
+        );
+    }
+
+    /// A `#fragment` names the heading above the link, by the TOC anchor (#75).
+    #[test]
+    fn a_fragment_link_scrolls_to_the_heading_above_it() {
+        let md = "# Hello\n\n[down](#hello)\n";
+        let elements = build_content_elements(md, &PathBuf::from("t.md"), &None);
+        let toc = toc::extract_toc(md);
+        assert_eq!(toc[0].anchor, "hello");
+
+        let link_row = (0..total_content_rows(&elements))
+            .find(|row| row_text(&elements, *row).contains("down"))
+            .expect("link row");
+        assert_eq!(
+            link_under(&elements, link_row, 0).as_deref(),
+            Some("#hello")
+        );
+
+        let heading = row_for_anchor(&elements, &toc, "hello").expect("heading");
+        assert!(
+            heading < link_row,
+            "the heading row {heading} must sit above the link row {link_row}"
+        );
+    }
+
+    /// The bullet is painted by the list, not by the link. Only the item text
+    /// carries the target (#75).
+    #[test]
+    fn a_list_marker_is_not_part_of_the_link() {
+        let elements =
+            build_content_elements("- [item](./a.md)\n", &PathBuf::from("docs/t.md"), &None);
+        let row = row_text(&elements, 0);
+        assert!(row.starts_with("• "), "{row:?}");
+        assert_eq!(link_under(&elements, 0, 0), None);
+        assert_eq!(link_under(&elements, 0, 1), None);
+        let item_at = row.find("item").expect("item");
+        assert_eq!(link_under(&elements, 0, item_at).as_deref(), Some("./a.md"));
+    }
+
+    #[test]
+    fn content_cell_stays_inside_the_pane() {
+        let area = Rect {
+            x: 10,
+            y: 4,
+            width: 5,
+            height: 2,
+        };
+        assert_eq!(content_cell(10, 4, area, 0), Some((0, 0)));
+        assert_eq!(content_cell(14, 5, area, 3), Some((4, 4)));
+        assert_eq!(content_cell(9, 4, area, 0), None);
+        assert_eq!(content_cell(15, 4, area, 0), None);
+        assert_eq!(content_cell(10, 3, area, 0), None);
+        assert_eq!(content_cell(10, 6, area, 0), None);
+        assert_eq!(content_cell(0, 0, Rect::default(), 0), None);
+    }
 }
 
 #[cfg(test)]
@@ -2614,7 +3054,7 @@ mod fidelity_tests {
             .into_iter()
             .filter_map(|item| match item {
                 ParsedLine::Text(line) => {
-                    Some(line.spans.iter().map(|s| s.content.as_ref()).collect())
+                    Some(line.line.spans.iter().map(|s| s.content.as_ref()).collect())
                 }
                 _ => None,
             })
@@ -2626,7 +3066,7 @@ mod fidelity_tests {
         markdown_to_lines_with_images(md)
             .into_iter()
             .filter_map(|item| match item {
-                ParsedLine::Text(line) => Some(line),
+                ParsedLine::Text(line) => Some(line.line),
                 _ => None,
             })
             .flat_map(|line| {
@@ -3007,7 +3447,7 @@ mod fidelity_tests {
         let block: Vec<Line<'static>> = markdown_to_lines_with_images(md)
             .into_iter()
             .filter_map(|item| match item {
-                ParsedLine::Text(line) => Some(line),
+                ParsedLine::Text(line) => Some(line.line),
                 _ => None,
             })
             .filter(|line| {
@@ -3048,7 +3488,7 @@ mod fidelity_tests {
         let block: Vec<Line<'static>> = markdown_to_lines_with_images(md)
             .into_iter()
             .filter_map(|item| match item {
-                ParsedLine::Text(line) => Some(line),
+                ParsedLine::Text(line) => Some(line.line),
                 _ => None,
             })
             .filter(|line| {

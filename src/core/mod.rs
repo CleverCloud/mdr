@@ -3,9 +3,6 @@ pub mod config;
 #[cfg(any(feature = "egui-backend", feature = "webview-backend"))]
 pub mod icon;
 pub mod image_validation;
-// The link decision is shared by the two backends that can follow one. The
-// terminal still paints a link and discards its target (#75).
-#[cfg(any(feature = "egui-backend", feature = "webview-backend"))]
 pub mod links;
 // The HTML pipeline exists for the webview backend; egui and tui render from
 // the Markdown source directly.
