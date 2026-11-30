@@ -435,9 +435,9 @@ fn build_toc_html(entries: &[toc::TocEntry]) -> String {
             ""
         };
         toc.push_str(&format!(
-            "<li class=\"toc-h{level}\" data-level=\"{level}\">{twisty}<a href=\"#{}\">{}</a></li>",
-            entry.anchor,
-            entry.text,
+            "<li class=\"toc-h{level}\" data-level=\"{level}\">{twisty}<a href=\"#{anchor}\">{text}</a></li>",
+            anchor = entry.anchor,
+            text = escape_html(&entry.text),
             level = entry.level,
         ));
     }
@@ -1586,6 +1586,22 @@ mod tests {
         let folds: Vec<bool> = items.iter().map(|li| li.contains("toc-twisty")).collect();
         assert_eq!(folds, [true, false, true, false, false]);
         assert!(items[3].starts_with(r#"<li class="toc-h3" data-level="3">"#));
+    }
+
+    #[test]
+    fn toc_heading_text_is_escaped() {
+        // The page allows inline scripts, so a heading that contains markup
+        // must not reach the sidebar as markup.
+        let html = build_toc_html(&[toc::TocEntry {
+            level: 1,
+            text: "x <script>alert(1)</script>".to_string(),
+            anchor: "x".to_string(),
+        }]);
+        assert!(!html.contains("<script>"), "{html}");
+        assert!(
+            html.contains("<a href=\"#x\">x &lt;script&gt;alert(1)&lt;/script&gt;</a>"),
+            "{html}"
+        );
     }
 
     #[test]
