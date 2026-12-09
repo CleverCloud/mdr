@@ -1420,7 +1420,17 @@ fn load_image_from_http(url: &str) -> Result<image::DynamicImage, Box<dyn std::e
     });
     let response = agent.get(url).call()?;
     let mut bytes = Vec::new();
-    response.into_body().into_reader().read_to_end(&mut bytes)?;
+    // One byte past the shared cap, then refuse before decoding. A huge
+    // non-image must be "too large", not a format error, and is not stored.
+    let max = crate::core::MAX_REMOTE_IMAGE_BYTES;
+    response
+        .into_body()
+        .into_reader()
+        .take(max + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(format!("remote image too large ({} bytes, max {max})", bytes.len()).into());
+    }
     let img = image::load_from_memory(&bytes)?;
     Ok(img)
 }
@@ -3330,6 +3340,55 @@ mod fidelity_tests {
             0,
             "offline mode must not reach the network"
         );
+    }
+
+    /// One-pixel PNG. A real image, so a size check that never runs and a
+    /// decoder that rejects everything fail for different reasons.
+    const ONE_PIXEL_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0B, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x60,
+        0x00, 0x02, 0x00, 0x00, 0x05, 0x00, 0x01, 0x7A, 0x5E, 0xAB, 0x3F, 0x00, 0x00, 0x00, 0x00,
+        0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    /// Serve `body` once on 127.0.0.1 and return its URL.
+    fn serve_png(body: Vec<u8>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            sock.write_all(header.as_bytes()).unwrap();
+            sock.write_all(&body).unwrap();
+        });
+        format!("http://127.0.0.1:{port}/x.png")
+    }
+
+    #[test]
+    fn an_oversized_remote_image_is_refused_for_its_size() {
+        // The graphical backends stop at 16 MiB. This one used to read the
+        // whole body, so a document could pin as much memory as the server sent.
+        let url = serve_png(vec![0u8; 16 * 1024 * 1024 + 1]);
+        let err = load_image_from_http(&url).unwrap_err().to_string();
+        assert!(
+            err.to_lowercase().contains("too large"),
+            "a body over 16 MiB must be refused for its size, got: {err}"
+        );
+    }
+
+    #[test]
+    fn a_small_remote_png_still_loads() {
+        let url = serve_png(ONE_PIXEL_PNG.to_vec());
+        let img = load_image_from_http(&url).expect("a 1x1 png is within the cap");
+        assert_eq!(img.width(), 1);
+        assert_eq!(img.height(), 1);
     }
 
     #[test]

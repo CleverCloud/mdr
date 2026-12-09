@@ -77,6 +77,18 @@ pub fn content_width() -> f32 {
     f32::from_bits(CONTENT_WIDTH.load(Ordering::Relaxed))
 }
 
+/// Remote images above this size are refused.
+///
+/// `core::net` (graphical backends) and the terminal reader share it, so a
+/// hostile document cannot make mdr allocate whatever a server sends. One byte
+/// past the cap is enough to notice; the body is not read further.
+#[cfg(any(
+    feature = "egui-backend",
+    feature = "webview-backend",
+    feature = "tui-backend"
+))]
+pub(crate) const MAX_REMOTE_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Which colour scheme the rendering should assume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Theme {

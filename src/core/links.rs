@@ -132,26 +132,62 @@ pub fn navigation_decision(url: &str, current_doc: &Path) -> NavDecision {
     NavDecision::Block
 }
 
+/// Program and arguments that open `url` in the system browser on `os`.
+///
+/// `os` is `"macos"`, `"windows"` or anything else (Linux and the BSDs).
+/// Kept separate from the spawn so the Windows command line can be tested
+/// on the other platforms. Windows goes through `rundll32` and the shell
+/// association: `explorer` does not open `mailto:`, and `cmd.exe` would
+/// re-parse `&`, `|` and `^`.
+fn browser_command(os: &str, url: &str) -> (&'static str, Vec<String>) {
+    if os == "macos" {
+        ("open", vec![url.to_string()])
+    } else if os == "windows" {
+        (
+            "rundll32",
+            vec!["url.dll,FileProtocolHandler".to_string(), url.to_string()],
+        )
+    } else {
+        ("xdg-open", vec![url.to_string()])
+    }
+}
+
 /// Open a URL with the system browser.
 ///
 /// No crate is pulled in for this: the platform opener is spawned directly.
 /// `Command` passes the URL as a single argument without a shell, so nothing in
-/// it can be interpreted — with the caveat that on Windows the URL travels
-/// through `cmd.exe`, whose own quoting rules are looser; only `http(s)` and
-/// `mailto` URLs, which [`navigation_decision`] alone produces, get here.
+/// it can be interpreted. Only `http(s)` and `mailto` URLs, which
+/// [`navigation_decision`] alone produces, get here.
 pub fn open_in_system_browser(url: &str) {
     crate::vlog!("opening in the system browser: {}", url);
-    let spawned = if cfg!(target_os = "macos") {
-        Command::new("open").arg(url).spawn()
+    let os = if cfg!(target_os = "macos") {
+        "macos"
     } else if cfg!(target_os = "windows") {
-        Command::new("cmd")
-            .args(["/c", "start", ""])
-            .arg(url)
-            .spawn()
+        "windows"
     } else {
-        Command::new("xdg-open").arg(url).spawn()
+        "linux"
     };
+    let (program, args) = browser_command(os, url);
+    let spawned = Command::new(program).args(args).spawn();
     if let Err(e) = spawned {
         crate::vlog!("could not open {}: {}", url, e);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_opener_does_not_hand_the_url_to_cmd() {
+        // `cmd /c start` re-parses the command line. Rust does not quote an
+        // argument that has no space, so `&` in the URL starts a second command.
+        let url = "https://example.com/a&calc.exe";
+        let (program, args) = browser_command("windows", url);
+        assert_ne!(program, "cmd", "cmd.exe re-parses & | ^ %");
+        assert!(
+            args.iter().any(|arg| arg == url),
+            "the url must stay one argument, got: {args:?}"
+        );
     }
 }
