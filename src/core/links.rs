@@ -98,8 +98,7 @@ pub fn navigation_decision(url: &str, current_doc: &Path) -> NavDecision {
 
     let lower = url.to_ascii_lowercase();
 
-    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
-    {
+    if opens_externally(url) {
         return NavDecision::OpenExternally(url.to_string());
     }
 
@@ -132,6 +131,16 @@ pub fn navigation_decision(url: &str, current_doc: &Path) -> NavDecision {
     NavDecision::Block
 }
 
+/// Whether mdr hands `url` to the system browser.
+///
+/// Only `http(s)` and `mailto`: the shell association opens anything it is
+/// given, so what [`navigation_decision`] allows is checked again here, at
+/// the point where the process is spawned.
+fn opens_externally(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+}
+
 /// Program and arguments that open `url` in the system browser on `os`.
 ///
 /// `os` is `"macos"`, `"windows"` or anything else (Linux and the BSDs).
@@ -139,26 +148,70 @@ pub fn navigation_decision(url: &str, current_doc: &Path) -> NavDecision {
 /// on the other platforms. Windows goes through `rundll32` and the shell
 /// association: `explorer` does not open `mailto:`, and `cmd.exe` would
 /// re-parse `&`, `|` and `^`.
-fn browser_command(os: &str, url: &str) -> (&'static str, Vec<String>) {
+fn browser_command(os: &str, url: &str) -> (String, Vec<String>) {
+    let url = encode_url_for_a_command_line(url);
     if os == "macos" {
-        ("open", vec![url.to_string()])
+        ("open".to_string(), vec![url])
     } else if os == "windows" {
         (
-            "rundll32",
-            vec!["url.dll,FileProtocolHandler".to_string(), url.to_string()],
+            windows_rundll32(),
+            vec!["url.dll,FileProtocolHandler".to_string(), url],
         )
     } else {
-        ("xdg-open", vec![url.to_string()])
+        ("xdg-open".to_string(), vec![url])
     }
+}
+
+/// The absolute path to `rundll32.exe`.
+///
+/// Windows resolves an unqualified name in the directory of the running
+/// executable, then the current directory, then `PATH` — before `System32`.
+/// mdr is often started from the folder of the document it shows, so a
+/// `rundll32.exe` dropped there would be run instead of the real one.
+fn windows_rundll32() -> String {
+    match std::env::var("SystemRoot") {
+        Ok(root) => format!("{root}\\System32\\rundll32.exe"),
+        Err(_) => "rundll32".to_string(),
+    }
+}
+
+/// Percent-encode the characters a command line would mangle.
+///
+/// Rust quotes an argument that contains a space or a tab, and escapes the
+/// `"` with a backslash. `rundll32` does not re-parse the line — it hands
+/// the rest of it to the entry point as it is — so the quotes would end up
+/// inside the URL. A space is not a legal character in a URI anyway: it is
+/// written `%20`.
+fn encode_url_for_a_command_line(url: &str) -> String {
+    let mut encoded = String::with_capacity(url.len());
+    for ch in url.chars() {
+        match ch {
+            ' ' => encoded.push_str("%20"),
+            '\t' => encoded.push_str("%09"),
+            '"' => encoded.push_str("%22"),
+            ch if ch.is_ascii_control() => {
+                encoded.push_str(&format!("%{:02X}", ch as u32));
+            }
+            ch => encoded.push(ch),
+        }
+    }
+    encoded
 }
 
 /// Open a URL with the system browser.
 ///
 /// No crate is pulled in for this: the platform opener is spawned directly.
-/// `Command` passes the URL as a single argument without a shell, so nothing in
-/// it can be interpreted. Only `http(s)` and `mailto` URLs, which
-/// [`navigation_decision`] alone produces, get here.
+/// `Command` passes the URL as a single argument without a shell, so no shell
+/// ever re-parses it — on Windows the characters a command line would mangle
+/// are percent-encoded first. Only `http(s)` and `mailto` URLs get here.
 pub fn open_in_system_browser(url: &str) {
+    if !opens_externally(url) {
+        crate::vlog!(
+            "not opening {}: only http(s) and mailto urls are opened",
+            url
+        );
+        return;
+    }
     crate::vlog!("opening in the system browser: {}", url);
     let os = if cfg!(target_os = "macos") {
         "macos"
@@ -189,5 +242,63 @@ mod tests {
             args.iter().any(|arg| arg == url),
             "the url must stay one argument, got: {args:?}"
         );
+    }
+
+    #[test]
+    fn the_windows_opener_is_rundll32_with_the_url_as_one_argument() {
+        // The program and its arguments are pinned: any other launcher would
+        // have to be checked again before it could be trusted with a URL.
+        let url = "https://example.com/a&calc.exe";
+        let (program, args) = browser_command("windows", url);
+        assert!(
+            program == "rundll32" || program.ends_with("\\System32\\rundll32.exe"),
+            "the opener must be the system rundll32, got: {program}"
+        );
+        assert_eq!(
+            args,
+            vec!["url.dll,FileProtocolHandler".to_string(), url.to_string()],
+            "the url must reach the shell association as one argument"
+        );
+    }
+
+    #[test]
+    fn a_url_with_a_space_or_a_quote_stays_one_argument() {
+        // Rust quotes an argument that contains a space, and `rundll32` does
+        // not re-parse the line: the quotes would become part of the URL.
+        let (program, args) = browser_command("windows", "https://example.com/a b\"c");
+        assert!(program.ends_with("rundll32.exe") || program == "rundll32");
+        assert_eq!(
+            args[1], "https://example.com/a%20b%22c",
+            "the url must hold neither a space nor a quote"
+        );
+    }
+
+    #[test]
+    fn a_url_is_percent_encoded_for_the_command_line() {
+        assert_eq!(
+            encode_url_for_a_command_line("https://a.com/a b"),
+            "https://a.com/a%20b"
+        );
+        // An already encoded URL is left alone: the `%` is not one of the
+        // characters the command line mangles.
+        assert_eq!(
+            encode_url_for_a_command_line("https://a.com/a%20b"),
+            "https://a.com/a%20b"
+        );
+        // UTF-8 survives.
+        assert_eq!(
+            encode_url_for_a_command_line("https://a.com/caf\u{e9}"),
+            "https://a.com/caf\u{e9}"
+        );
+    }
+
+    #[test]
+    fn only_http_and_mailto_urls_are_opened_externally() {
+        assert!(opens_externally("https://example.com"));
+        assert!(opens_externally("http://example.com"));
+        assert!(opens_externally("mailto:someone@example.com"));
+        assert!(!opens_externally("file:///etc/passwd"));
+        assert!(!opens_externally("javascript:alert(1)"));
+        assert!(!opens_externally(""));
     }
 }

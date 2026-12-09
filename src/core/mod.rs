@@ -80,8 +80,10 @@ pub fn content_width() -> f32 {
 /// Remote images above this size are refused.
 ///
 /// `core::net` (graphical backends) and the terminal reader share it, so a
-/// hostile document cannot make mdr allocate whatever a server sends. One byte
-/// past the cap is enough to notice; the body is not read further.
+/// hostile document cannot make mdr download more than the cap whatever a
+/// server sends. One byte past the cap is enough to notice; the body is not
+/// read further. The decoded image has bounds of its own: the `image` crate
+/// caps the memory a decoder may take.
 #[cfg(any(
     feature = "egui-backend",
     feature = "webview-backend",

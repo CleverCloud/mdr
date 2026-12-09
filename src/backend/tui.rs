@@ -1429,7 +1429,9 @@ fn load_image_from_http(url: &str) -> Result<image::DynamicImage, Box<dyn std::e
         .take(max + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max {
-        return Err(format!("remote image too large ({} bytes, max {max})", bytes.len()).into());
+        // The reader stopped at `max + 1`, so the size read here is not the
+        // size the server sent: only the cap is known.
+        return Err(format!("remote image too large (more than {max} bytes)").into());
     }
     let img = image::load_from_memory(&bytes)?;
     Ok(img)
@@ -3366,20 +3368,24 @@ mod fidelity_tests {
                 body.len()
             );
             sock.write_all(header.as_bytes()).unwrap();
-            sock.write_all(&body).unwrap();
+            // The client stops reading at the cap and closes the connection,
+            // so writing the rest of the body fails: that is the point, not
+            // an error to report.
+            let _ = sock.write_all(&body);
         });
         format!("http://127.0.0.1:{port}/x.png")
     }
 
     #[test]
     fn an_oversized_remote_image_is_refused_for_its_size() {
-        // The graphical backends stop at 16 MiB. This one used to read the
-        // whole body, so a document could pin as much memory as the server sent.
-        let url = serve_png(vec![0u8; 16 * 1024 * 1024 + 1]);
+        // The graphical backends stop at the shared cap. This one used to read
+        // the whole body, so a document could pin as much memory as the server
+        // sent.
+        let url = serve_png(vec![0u8; crate::core::MAX_REMOTE_IMAGE_BYTES as usize + 1]);
         let err = load_image_from_http(&url).unwrap_err().to_string();
         assert!(
             err.to_lowercase().contains("too large"),
-            "a body over 16 MiB must be refused for its size, got: {err}"
+            "a body over the cap must be refused for its size, got: {err}"
         );
     }
 
