@@ -5,6 +5,40 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1] - 2026-12-09
+
+### Security
+
+- **A clicked link on Windows no longer travels through `cmd.exe`.** `cmd /c
+  start` re-parses the command line, and Rust does not quote an argument
+  that has no space: `&`, `|` and `^` in the URL start a second command.
+  The URL now goes to `rundll32` and the shell association, so it stays
+  one argument. `explorer` is not used, because it does not open `mailto:`.
+
+- **The terminal refuses a remote image over 16 MiB.** The graphical
+  backends already stopped there; the terminal read the whole body, so a
+  document could make mdr allocate whatever the server sent. Both readers
+  share the same cap now, and the download stops one byte past it: the
+  refusal says the body is too large rather than failing to decode.
+
+### Fixed
+
+- **A URL with a space is no longer mangled on Windows.** An angle-bracket
+  destination keeps its spaces, and `rundll32` hands the rest of the command
+  line to the shell association as it is — while Rust quotes an argument
+  that contains a space. The characters a command line would mangle are
+  percent-encoded before the URL is handed over.
+
+- **The Windows opener is the system `rundll32`.** Windows looks in the
+  folder of the running executable, then the current directory, then
+  `PATH`, before `System32`; mdr is often started from the folder of the
+  document it shows, so a `rundll32.exe` dropped there would have been run
+  instead of the real one.
+
+- **A heading cannot put a script in the web table of contents.** The
+  heading text is escaped since 0.7.0 (#78); the regression test lands
+  here, so the escape cannot silently go away.
+
 ## [0.7.0] - 2026-12-03
 
 A clicked link stays in mdr, the web page can be printed for an editor
@@ -771,6 +805,7 @@ an empty one. Fixed in the tests; the product code was correct.
 - TOC scroll navigation in egui backend
 - Mermaid rendering robustness in egui backend
 
+[0.7.1]: https://github.com/CleverCloud/mdr/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/CleverCloud/mdr/compare/v0.6.1...v0.7.0
 [0.3.2]: https://github.com/CleverCloud/mdr/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/CleverCloud/mdr/compare/v0.3.0...v0.3.1
