@@ -2,8 +2,8 @@ use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
 
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers, MouseButton,
-    MouseEventKind,
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -531,111 +531,7 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             if let Event::Key(key) = ev {
-                if app.search_mode {
-                    match key.code {
-                        KeyCode::Esc => {
-                            app.search_mode = false;
-                            app.search_query.clear();
-                            app.search_matches.clear();
-                            app.current_match_idx = 0;
-                        }
-                        KeyCode::Enter => {
-                            if !app.search_matches.is_empty() {
-                                app.current_match_idx =
-                                    (app.current_match_idx + 1) % app.search_matches.len();
-                                app.scroll_offset = app.search_matches[app.current_match_idx];
-                            }
-                        }
-                        KeyCode::Backspace => {
-                            app.search_query.pop();
-                            update_search_matches(&mut app);
-                        }
-                        KeyCode::Char(c) => {
-                            app.search_query.push(c);
-                            update_search_matches(&mut app);
-                        }
-                        _ => {}
-                    }
-                } else {
-                    match key.code {
-                        KeyCode::Char('q') | KeyCode::Esc => app.should_quit = true,
-                        KeyCode::Char('t') if is_theme_toggle(key.code, key.modifiers) => {
-                            // The terminal owns its background, so a theme here
-                            // is the colours code blocks are highlighted in.
-                            // They are baked into the spans when the document
-                            // is built, so the flip has to rebuild it.
-                            toggle_syntax_theme();
-                            rebuild_rendered(&mut app);
-                        }
-                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                            app.should_quit = true;
-                        }
-                        KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                            app.search_mode = true;
-                        }
-                        KeyCode::Char('/') => {
-                            app.search_mode = true;
-                        }
-                        KeyCode::Char('n') => {
-                            if !app.search_matches.is_empty() {
-                                app.current_match_idx =
-                                    (app.current_match_idx + 1) % app.search_matches.len();
-                                app.scroll_offset = app.search_matches[app.current_match_idx];
-                            }
-                        }
-                        KeyCode::Char('N') => {
-                            if !app.search_matches.is_empty() {
-                                app.current_match_idx = if app.current_match_idx == 0 {
-                                    app.search_matches.len() - 1
-                                } else {
-                                    app.current_match_idx - 1
-                                };
-                                app.scroll_offset = app.search_matches[app.current_match_idx];
-                            }
-                        }
-                        KeyCode::Down | KeyCode::Char('j') => {
-                            if app.focus_toc {
-                                if app.toc_selected < app.toc_entries.len().saturating_sub(1) {
-                                    app.toc_selected += 1;
-                                }
-                            } else {
-                                app.scroll_offset = app.scroll_offset.saturating_add(1);
-                            }
-                        }
-                        KeyCode::Up | KeyCode::Char('k') => {
-                            if app.focus_toc {
-                                app.toc_selected = app.toc_selected.saturating_sub(1);
-                            } else {
-                                app.scroll_offset = app.scroll_offset.saturating_sub(1);
-                            }
-                        }
-                        KeyCode::PageDown | KeyCode::Char(' ') => {
-                            app.scroll_offset = app.scroll_offset.saturating_add(20);
-                        }
-                        KeyCode::PageUp => {
-                            app.scroll_offset = app.scroll_offset.saturating_sub(20);
-                        }
-                        KeyCode::Home | KeyCode::Char('g') => {
-                            app.scroll_offset = 0;
-                        }
-                        KeyCode::End | KeyCode::Char('G') => {
-                            let total_rows = total_content_rows(&app.rendered);
-                            app.scroll_offset = total_rows.saturating_sub(1);
-                        }
-                        KeyCode::Tab => {
-                            app.focus_toc = !app.focus_toc;
-                        }
-                        KeyCode::Enter if app.focus_toc => {
-                            if let Some(offset) =
-                                find_heading_row(&app.rendered, &app.toc_entries, app.toc_selected)
-                            {
-                                app.scroll_offset = offset;
-                                app.focus_toc = false;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+                handle_key(&mut app, key);
             }
         }
 
@@ -648,6 +544,123 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     // The terminal is restored by `_restore` going out of scope, here and on
     // every early return above it.
     Ok(())
+}
+
+/// Act on a key event.
+///
+/// Only a press and a repeat act. crossterm 0.29 delivers a release event for
+/// every key on Windows (see its changelog: "Add key release event for
+/// windows"), so acting on releases ran every action twice (#83). A repeat
+/// still acts: holding a key down is how auto-repeat — and the kitty keyboard
+/// protocol — scrolls a document.
+fn handle_key(app: &mut TuiApp, key: KeyEvent) {
+    if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+        return;
+    }
+
+    if app.search_mode {
+        match key.code {
+            KeyCode::Esc => {
+                app.search_mode = false;
+                app.search_query.clear();
+                app.search_matches.clear();
+                app.current_match_idx = 0;
+            }
+            KeyCode::Enter => {
+                if !app.search_matches.is_empty() {
+                    app.current_match_idx = (app.current_match_idx + 1) % app.search_matches.len();
+                    app.scroll_offset = app.search_matches[app.current_match_idx];
+                }
+            }
+            KeyCode::Backspace => {
+                app.search_query.pop();
+                update_search_matches(app);
+            }
+            KeyCode::Char(c) => {
+                app.search_query.push(c);
+                update_search_matches(app);
+            }
+            _ => {}
+        }
+    } else {
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => app.should_quit = true,
+            KeyCode::Char('t') if is_theme_toggle(key.code, key.modifiers) => {
+                // The terminal owns its background, so a theme here
+                // is the colours code blocks are highlighted in.
+                // They are baked into the spans when the document
+                // is built, so the flip has to rebuild it.
+                toggle_syntax_theme();
+                rebuild_rendered(app);
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.should_quit = true;
+            }
+            KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.search_mode = true;
+            }
+            KeyCode::Char('/') => {
+                app.search_mode = true;
+            }
+            KeyCode::Char('n') => {
+                if !app.search_matches.is_empty() {
+                    app.current_match_idx = (app.current_match_idx + 1) % app.search_matches.len();
+                    app.scroll_offset = app.search_matches[app.current_match_idx];
+                }
+            }
+            KeyCode::Char('N') => {
+                if !app.search_matches.is_empty() {
+                    app.current_match_idx = if app.current_match_idx == 0 {
+                        app.search_matches.len() - 1
+                    } else {
+                        app.current_match_idx - 1
+                    };
+                    app.scroll_offset = app.search_matches[app.current_match_idx];
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if app.focus_toc {
+                    if app.toc_selected < app.toc_entries.len().saturating_sub(1) {
+                        app.toc_selected += 1;
+                    }
+                } else {
+                    app.scroll_offset = app.scroll_offset.saturating_add(1);
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if app.focus_toc {
+                    app.toc_selected = app.toc_selected.saturating_sub(1);
+                } else {
+                    app.scroll_offset = app.scroll_offset.saturating_sub(1);
+                }
+            }
+            KeyCode::PageDown | KeyCode::Char(' ') => {
+                app.scroll_offset = app.scroll_offset.saturating_add(20);
+            }
+            KeyCode::PageUp => {
+                app.scroll_offset = app.scroll_offset.saturating_sub(20);
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                app.scroll_offset = 0;
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                let total_rows = total_content_rows(&app.rendered);
+                app.scroll_offset = total_rows.saturating_sub(1);
+            }
+            KeyCode::Tab => {
+                app.focus_toc = !app.focus_toc;
+            }
+            KeyCode::Enter if app.focus_toc => {
+                if let Some(offset) =
+                    find_heading_row(&app.rendered, &app.toc_entries, app.toc_selected)
+                {
+                    app.scroll_offset = offset;
+                    app.focus_toc = false;
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Puts the terminal back the way it was found, whatever happens on the way out.
@@ -2395,6 +2408,51 @@ mod tests {
         (0..buffer.area.width)
             .filter(|x| buffer[(*x, bottom)].style().bg == Some(Color::Rgb(40, 40, 40)))
             .count()
+    }
+
+    #[test]
+    fn a_key_release_does_not_repeat_the_action() {
+        // crossterm delivers a release event for every key on Windows (see
+        // its changelog: "Add key release event for windows"), so the reader
+        // acted twice on each keystroke. Only the press may act.
+        let mut app = app_for_drawing("one\ntwo\nthree\n");
+
+        handle_key(
+            &mut app,
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('j'),
+                crossterm::event::KeyModifiers::NONE,
+            ),
+        );
+        assert_eq!(app.scroll_offset, 1, "a key press scrolls once");
+
+        handle_key(
+            &mut app,
+            crossterm::event::KeyEvent::new_with_kind(
+                crossterm::event::KeyCode::Char('j'),
+                crossterm::event::KeyModifiers::NONE,
+                crossterm::event::KeyEventKind::Release,
+            ),
+        );
+        assert_eq!(app.scroll_offset, 1, "a key release must not scroll again");
+    }
+
+    #[test]
+    fn a_key_repeat_still_scrolls() {
+        // A repeat is not a release: holding a key down is how auto-repeat —
+        // and the kitty keyboard protocol — scrolls a document, so a repeat
+        // must still act.
+        let mut app = app_for_drawing("one\ntwo\nthree\n");
+
+        handle_key(
+            &mut app,
+            crossterm::event::KeyEvent::new_with_kind(
+                crossterm::event::KeyCode::Char('j'),
+                crossterm::event::KeyModifiers::NONE,
+                crossterm::event::KeyEventKind::Repeat,
+            ),
+        );
+        assert_eq!(app.scroll_offset, 1, "a key repeat still scrolls");
     }
 
     #[test]
