@@ -87,8 +87,8 @@ enum ContentElement {
     /// so this costs no more memory than before.
     Image {
         image: image::DynamicImage,
-        /// The encoded image, and the pane width it was encoded for.
-        protocol: Option<(u16, Box<SlicedProtocol>)>,
+        /// The encoded image, for the width of the pane.
+        protocol: Box<SlicedProtocol>,
         _alt: String,
         height: u16,
     },
@@ -1024,9 +1024,6 @@ fn render_content_elements(
                 // the rows that stay visible are the rows the image had before
                 // the scroll, instead of the picture being squeezed into the
                 // strip that is left (#13).
-                let Some((_, protocol)) = protocol.as_ref() else {
-                    continue;
-                };
                 let visible_height = (*height as usize).saturating_sub(skip_within) as u16;
                 if visible_height == 0 {
                     continue;
@@ -1264,7 +1261,7 @@ fn reencode_images(elements: &mut [ContentElement], picker: &Option<Picker>, wid
                 continue;
             };
             *height = new_height;
-            *protocol = Some((width, encoded));
+            *protocol = encoded;
         }
     }
 }
@@ -1303,7 +1300,7 @@ fn build_content_elements(
                                         Some((image, protocol, height)) => {
                                             elements.push(ContentElement::Image {
                                                 image,
-                                                protocol: Some((width, protocol)),
+                                                protocol,
                                                 _alt: "mermaid diagram".to_string(),
                                                 height,
                                             });
@@ -1339,7 +1336,7 @@ fn build_content_elements(
                                 Some((image, protocol, height)) => {
                                     elements.push(ContentElement::Image {
                                         image,
-                                        protocol: Some((width, protocol)),
+                                        protocol,
                                         _alt: alt,
                                         height,
                                     });
