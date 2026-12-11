@@ -87,17 +87,23 @@ pub fn github_css() -> String {
         })
         .collect();
 
+    // The cap on the document column is opt-in: without one, the column
+    // takes the width of the pane and the document follows the window.
+    let cap = match crate::core::content_width() {
+        Some(width) => format!(".content {{ max-width: {width}px; }}\n"),
+        None => String::new(),
+    };
+
     format!(
         "@media (prefers-color-scheme: dark) {{\n    :root {{ {dark} }}\n}}\n\
          @media (prefers-color-scheme: light) {{\n    :root {{ {light} }}\n}}\n\
          :root {{ --base-font-size: {base}px; --code-font-size: {code}%; \
-         --line-height: {line}; --content-width: {width}px; }}\n{headings}{rest}",
+         --line-height: {line}; }}\n{headings}{rest}{cap}",
         dark = variables(&style::DARK),
         light = variables(&style::LIGHT),
         base = style::BASE_FONT_SIZE,
         code = style::CODE_FONT_SCALE * 100.0,
         line = style::LINE_HEIGHT,
-        width = crate::core::content_width(),
         rest = STATIC_CSS,
     )
 }
@@ -183,7 +189,6 @@ body.toc-hidden .sidebar-toggle::before { content: "\00BB"; }
 body.toc-hidden .content { padding-left: 48px; }
 .content {
     margin-left: 250px;
-    max-width: var(--content-width);
     padding: 32px 24px 3rem;
     flex: 1;
 }

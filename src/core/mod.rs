@@ -58,23 +58,39 @@ pub fn offline() -> bool {
     OFFLINE.load(Ordering::Relaxed)
 }
 
-/// The widest the document column is drawn, in points (`gui`) or CSS pixels
-/// (`web`), when the config file does not say otherwise.
-pub const DEFAULT_CONTENT_WIDTH: f32 = 900.0;
+/// The cap on the document column, as `f32` bits: there is no atomic float.
+static CONTENT_WIDTH: AtomicU32 = AtomicU32::new(0);
 
-/// The column width as `f32` bits: there is no atomic float.
-static CONTENT_WIDTH: AtomicU32 = AtomicU32::new(DEFAULT_CONTENT_WIDTH.to_bits());
+/// Whether a cap is set at all.
+///
+/// The value is written before this flag, and the flag is read with
+/// `Acquire`: a reader that sees the cap sees the width it goes with.
+static CONTENT_WIDTH_SET: AtomicBool = AtomicBool::new(false);
 
-pub fn set_content_width(width: f32) {
-    CONTENT_WIDTH.store(width.to_bits(), Ordering::Relaxed);
+/// Set the cap on the document column.
+///
+/// `None` means no cap: the column takes the width of the pane. The cap is
+/// opt-in (#73) — a document that fills the pane follows the window, and
+/// anyone who wants a narrower column sets `content-width` in the config
+/// file.
+pub fn set_content_width(width: Option<f32>) {
+    match width {
+        Some(width) => {
+            CONTENT_WIDTH.store(width.to_bits(), Ordering::Relaxed);
+            CONTENT_WIDTH_SET.store(true, Ordering::Release);
+        }
+        None => CONTENT_WIDTH_SET.store(false, Ordering::Release),
+    }
 }
 
-/// The width the two graphical backends cap the document column at, so a line
-/// does not run the width of a wide monitor; `content-width` in the config
-/// file moves it.
+/// The cap on the document column, if one is set.
 #[cfg(any(feature = "egui-backend", feature = "webview-backend"))]
-pub fn content_width() -> f32 {
-    f32::from_bits(CONTENT_WIDTH.load(Ordering::Relaxed))
+pub fn content_width() -> Option<f32> {
+    if CONTENT_WIDTH_SET.load(Ordering::Acquire) {
+        Some(f32::from_bits(CONTENT_WIDTH.load(Ordering::Relaxed)))
+    } else {
+        None
+    }
 }
 
 /// Remote images above this size are refused.
