@@ -9,12 +9,13 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
+use ratatui::layout::Size;
 use ratatui::prelude::*;
 use ratatui::widgets::*;
 
+use ratatui_image::Resize;
 use ratatui_image::picker::Picker;
-use ratatui_image::protocol::StatefulProtocol;
-use ratatui_image::{Resize, StatefulImage};
+use ratatui_image::sliced::{SignedPosition, SlicedImage, SlicedProtocol};
 
 use crate::core::toc::{self, TocEntry};
 use crate::core::watcher::Watch;
@@ -70,16 +71,24 @@ impl WrappedText {
 }
 
 /// Represents a single line element in the rendered content.
-/// Lines can be either text (rendered as ratatui Lines) or images (rendered as `StatefulImage`).
+/// Lines can be either text (rendered as ratatui Lines) or images (rendered as `SlicedImage`).
 enum ContentElement {
     TextLine(WrappedText),
     /// An image element that spans a number of rows in the terminal.
-    /// Stores the stateful protocol, alt text (for fallback), and the desired height in rows.
+    /// Stores the encoded image, alt text (for fallback), and the height in rows.
     ///
-    /// `StatefulProtocol` is by far the largest variant, so it is boxed to keep
-    /// `Vec<ContentElement>` — one entry per rendered line — small.
+    /// The image is drawn at its own size and clipped by the pane, so the rows
+    /// that stay visible while the document scrolls are the rows the image had
+    /// before the scroll (#13).
+    ///
+    /// The decoded image is kept next to the protocol, so the protocol can be
+    /// encoded again when the pane width changes: the size of an image
+    /// depends on that width. An encoded protocol keeps its source anyway,
+    /// so this costs no more memory than before.
     Image {
-        protocol: Box<StatefulProtocol>,
+        image: image::DynamicImage,
+        /// The encoded image, for the width of the pane.
+        protocol: Box<SlicedProtocol>,
         _alt: String,
         height: u16,
     },
@@ -449,7 +458,7 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     // The document is drawn first, and the query only happens for documents that
     // actually have something to draw.
     let needs_picker = document_needs_picker(&content);
-    let rendered = build_content_elements(&content, &file_path, &None);
+    let rendered = build_content_elements(&content, &file_path, &None, 0);
     let watch = crate::core::watcher::watch_file(&file_path)?;
 
     let mut app = TuiApp {
@@ -725,7 +734,12 @@ fn ensure_picker(app: &mut TuiApp) {
 /// Rebuild the rendered elements from the current document content.
 fn rebuild_rendered(app: &mut TuiApp) {
     let content = std::mem::take(&mut app.content);
-    app.rendered = build_content_elements(&content, &app.file_path, &app.picker);
+    app.rendered = build_content_elements(
+        &content,
+        &app.file_path,
+        &app.picker,
+        app.content_width as u16,
+    );
     rewrap_elements(&mut app.rendered, app.content_width);
     app.content = content;
 }
@@ -829,6 +843,10 @@ fn ui(f: &mut Frame, app: &mut TuiApp) {
     if inner_area.width as usize != app.content_width {
         app.content_width = inner_area.width as usize;
         rewrap_elements(&mut app.rendered, app.content_width);
+        // The images are encoded for the width of the pane, so they are
+        // encoded again for the new one. Their height changes with it, and
+        // that height feeds the scroll offsets too.
+        reencode_images(&mut app.rendered, &app.picker, inner_area.width);
         app.search_matches = compute_search_matches(&app.rendered, &app.search_query);
         if app.current_match_idx >= app.search_matches.len() {
             app.current_match_idx = 0;
@@ -1002,26 +1020,32 @@ fn render_content_elements(
             ContentElement::Image {
                 protocol, height, ..
             } => {
-                // Show the visible portion of the image.
-                // When partially scrolled, show only the remaining rows.
+                // The image is drawn at its own size and clipped by the pane:
+                // the rows that stay visible are the rows the image had before
+                // the scroll, instead of the picture being squeezed into the
+                // strip that is left (#13).
                 let visible_height = (*height as usize).saturating_sub(skip_within) as u16;
                 if visible_height == 0 {
                     continue;
                 }
                 let remaining = available_height - y_offset;
-                let render_height = visible_height.min(remaining);
-                if render_height == 0 {
-                    continue;
+                if remaining == 0 {
+                    break;
                 }
                 let img_area = Rect {
                     x: area.x,
                     y: area.y + y_offset,
                     width: area.width,
-                    height: render_height,
+                    height: remaining,
                 };
-                let image_widget = StatefulImage::default().resize(Resize::Fit(None));
-                f.render_stateful_widget(image_widget, img_area, protocol.as_mut());
-                y_offset += render_height;
+                // The position is relative to the area: the rows of the image
+                // that are above the pane are cut. The offset is bounded by
+                // the height of the image, which `SignedPosition` holds as an
+                // `i16`.
+                let offset = skip_within.min(i16::MAX as usize) as i16;
+                let position = SignedPosition::from((0, -offset));
+                f.render_widget(SlicedImage::new(protocol, position), img_area);
+                y_offset += visible_height.min(remaining);
             }
         }
     }
@@ -1164,11 +1188,90 @@ fn open_linked_document(app: &mut TuiApp, path: PathBuf) {
     rebuild_rendered(app);
 }
 
+/// The most rows an image may take in the document.
+const MAX_IMAGE_ROWS: u16 = 40;
+
+/// The width the images are encoded for before the pane width is known.
+///
+/// The pane width is only known after the first frame, and the images are
+/// encoded before it: a nominal width keeps them sane until then.
+const NOMINAL_IMAGE_WIDTH: u16 = 100;
+
+/// The size, in cells, an image is drawn at.
+///
+/// The image keeps its proportions and is never enlarged: it is scaled down
+/// to fit the width of the pane and to at most [`MAX_IMAGE_ROWS`] rows. The
+/// size never depends on the scroll — the image is drawn once and clipped by
+/// the pane, so what stays visible is what was there before the scroll.
+fn image_cell_size(picker: &Picker, image: &image::DynamicImage, max_width: u16) -> Size {
+    let natural = Resize::natural_size(image, picker.font_size());
+    if natural.width == 0 || natural.height == 0 {
+        return Size::new(1, 1);
+    }
+    let max_width = if max_width == 0 {
+        NOMINAL_IMAGE_WIDTH
+    } else {
+        max_width
+    };
+    let width = natural.width.min(max_width);
+    let height = natural.height.min(MAX_IMAGE_ROWS);
+    // Scale down to fit the box, keeping the proportions. Never up.
+    let scale = (f64::from(width) / f64::from(natural.width))
+        .min(f64::from(height) / f64::from(natural.height))
+        .min(1.0);
+    Size::new(
+        ((f64::from(natural.width) * scale).round() as u16).max(1),
+        ((f64::from(natural.height) * scale).round() as u16).max(1),
+    )
+}
+
+/// Encode an image for a pane of `width` columns.
+///
+/// The protocol is built once, for that size: it is what makes the image
+/// clipped rather than re-fitted on every scroll.
+fn encode_image(
+    picker: &Picker,
+    image: image::DynamicImage,
+    width: u16,
+) -> Option<(image::DynamicImage, Box<SlicedProtocol>, u16)> {
+    let size = image_cell_size(picker, &image, width);
+    let protocol =
+        SlicedProtocol::new_with_resize(picker, image.clone(), size, Resize::Fit(None)).ok()?;
+    let height = protocol.size().height;
+    Some((image, Box::new(protocol), height))
+}
+
+/// Encode the images again for a new pane width.
+///
+/// The size of an image depends on the width of the pane, so the protocol is
+/// built again. The decoded image is kept for that.
+fn reencode_images(elements: &mut [ContentElement], picker: &Option<Picker>, width: u16) {
+    let Some(picker) = picker else {
+        return;
+    };
+    for element in elements.iter_mut() {
+        if let ContentElement::Image {
+            image,
+            protocol,
+            height,
+            ..
+        } = element
+        {
+            let Some((_, encoded, new_height)) = encode_image(picker, image.clone(), width) else {
+                continue;
+            };
+            *height = new_height;
+            *protocol = encoded;
+        }
+    }
+}
+
 /// Build content elements from markdown, loading images where possible.
 fn build_content_elements(
     content: &str,
     file_path: &PathBuf,
     picker: &Option<Picker>,
+    width: u16,
 ) -> Vec<ContentElement> {
     let text_lines = markdown_to_lines_with_images(content);
     let canonical_file = std::fs::canonicalize(file_path).unwrap_or_else(|_| {
@@ -1193,19 +1296,19 @@ fn build_content_elements(
                         match rasterize_svg(&svg) {
                             Ok(dyn_img) => {
                                 if let Some(picker) = picker {
-                                    let (img_w, img_h) = (dyn_img.width(), dyn_img.height());
-                                    let aspect = f64::from(img_h) / f64::from(img_w);
-                                    let target_cols = 100u16;
-                                    let target_rows =
-                                        (f64::from(target_cols) * aspect / 2.0).ceil() as u16;
-                                    let height = target_rows.clamp(4, 40);
-
-                                    let protocol = Box::new(picker.new_resize_protocol(dyn_img));
-                                    elements.push(ContentElement::Image {
-                                        protocol,
-                                        _alt: "mermaid diagram".to_string(),
-                                        height,
-                                    });
+                                    match encode_image(picker, dyn_img, width) {
+                                        Some((image, protocol, height)) => {
+                                            elements.push(ContentElement::Image {
+                                                image,
+                                                protocol,
+                                                _alt: "mermaid diagram".to_string(),
+                                                height,
+                                            });
+                                        }
+                                        None => {
+                                            push_mermaid_fallback_code(&mut elements, &source);
+                                        }
+                                    }
                                 } else {
                                     // No picker: fall back to code block display
                                     push_mermaid_fallback_code(&mut elements, &source);
@@ -1225,54 +1328,50 @@ fn build_content_elements(
                 if let Some(picker) = picker {
                     match load_image(&url, base_dir) {
                         Ok(dyn_img) => {
-                            // Calculate image height in rows. Use a reasonable default:
-                            // Fill terminal width for readable images.
-                            let (img_w, img_h) = (dyn_img.width(), dyn_img.height());
-                            let aspect = f64::from(img_h) / f64::from(img_w);
-                            let target_cols = 100u16;
-                            let target_rows = (f64::from(target_cols) * aspect / 2.0).ceil() as u16;
-                            let height = target_rows.clamp(4, 40);
-
-                            let protocol = Box::new(picker.new_resize_protocol(dyn_img));
-                            elements.push(ContentElement::Image {
-                                protocol,
-                                _alt: alt,
-                                height,
-                            });
+                            // The image is encoded for the width of the pane, so
+                            // it is drawn at its own size and clipped by the
+                            // pane — the rows that stay visible while the
+                            // document scrolls are the rows it had before.
+                            match encode_image(picker, dyn_img, width) {
+                                Some((image, protocol, height)) => {
+                                    elements.push(ContentElement::Image {
+                                        image,
+                                        protocol,
+                                        _alt: alt,
+                                        height,
+                                    });
+                                }
+                                None => push_image_placeholder(&mut elements, &alt),
+                            }
                         }
                         Err(_) => {
-                            let label = if alt.is_empty() {
-                                "image".to_string()
-                            } else {
-                                alt
-                            };
-                            elements.push(ContentElement::ImagePlaceholder(WrappedText::new(
-                                Line::from(Span::styled(
-                                    format!("[Image: {label}]"),
-                                    Style::default().fg(Color::Magenta).italic(),
-                                )),
-                            )));
+                            push_image_placeholder(&mut elements, &alt);
                         }
                     }
                 } else {
                     // No picker available (terminal doesn't support image protocols or detection failed)
-                    let label = if alt.is_empty() {
-                        "image".to_string()
-                    } else {
-                        alt
-                    };
-                    elements.push(ContentElement::ImagePlaceholder(WrappedText::new(
-                        Line::from(Span::styled(
-                            format!("[Image: {label}]"),
-                            Style::default().fg(Color::Magenta).italic(),
-                        )),
-                    )));
+                    push_image_placeholder(&mut elements, &alt);
                 }
             }
         }
     }
 
     elements
+}
+
+/// Push the placeholder shown in place of an image that cannot be drawn.
+fn push_image_placeholder(elements: &mut Vec<ContentElement>, alt: &str) {
+    let label = if alt.is_empty() {
+        "image".to_string()
+    } else {
+        alt.to_string()
+    };
+    elements.push(ContentElement::ImagePlaceholder(WrappedText::new(
+        Line::from(Span::styled(
+            format!("[Image: {label}]"),
+            Style::default().fg(Color::Magenta).italic(),
+        )),
+    )));
 }
 
 /// Push a mermaid code block as fallback text when rendering fails or no picker is available.
@@ -2374,7 +2473,7 @@ mod tests {
         let (_tx, watch) = Watch::detached();
         TuiApp {
             content: content.to_string(),
-            rendered: build_content_elements(content, &PathBuf::from("t.md"), &None),
+            rendered: build_content_elements(content, &PathBuf::from("t.md"), &None, 0),
             toc_entries: crate::core::toc::extract_toc(content),
             file_path: PathBuf::from("t.md"),
             watch,
@@ -2408,6 +2507,188 @@ mod tests {
         (0..buffer.area.width)
             .filter(|x| buffer[(*x, bottom)].style().bg == Some(Color::Rgb(40, 40, 40)))
             .count()
+    }
+
+    /// Build an app with just enough state to draw a frame, with an image
+    /// protocol so an image is drawn rather than replaced by its alt text.
+    fn app_for_drawing_with_picker(content: &str, picker: Option<Picker>) -> TuiApp {
+        let (_tx, watch) = Watch::detached();
+        TuiApp {
+            content: content.to_string(),
+            rendered: build_content_elements(content, &PathBuf::from("t.md"), &picker, 0),
+            toc_entries: crate::core::toc::extract_toc(content),
+            file_path: PathBuf::from("t.md"),
+            watch,
+            picker,
+            picker_queried: true,
+            content_width: 0,
+            viewport: ContentViewport::default(),
+            scroll_offset: 0,
+            toc_selected: 0,
+            focus_toc: false,
+            should_quit: false,
+            search_mode: false,
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            current_match_idx: 0,
+        }
+    }
+
+    /// A one-to-two PNG with a vertical gradient, as a data URI.
+    ///
+    /// The gradient is what makes a re-fit visible: an image re-fitted to a
+    /// smaller area is scaled down, so the pixels of the rows that stay
+    /// visible change, while an image that is only clipped keeps them.
+    fn gradient_png_data_uri() -> String {
+        let mut img = image::RgbaImage::new(40, 80);
+        for y in 0..80 {
+            let shade = (y * 255 / 80) as u8;
+            for x in 0..40 {
+                img.put_pixel(x, y, image::Rgba([shade, 255 - shade, 128, 255]));
+            }
+        }
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        format!(
+            "data:image/png;base64,{}",
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png)
+        )
+    }
+
+    /// The pane the document is drawn in.
+    fn content_pane(width: u16, height: u16) -> Rect {
+        let chunks = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(30), Constraint::Min(1)])
+            .split(Rect::new(0, 0, width, height));
+        Block::default().borders(Borders::ALL).inner(chunks[1])
+    }
+
+    /// The rows of the content pane that hold an image, with their pixels.
+    ///
+    /// The half-block protocol paints every image cell with a colour of its
+    /// own, while plain text keeps the buffer's default. Only the content
+    /// pane is scanned: the border, the sidebar and the help bar are outside
+    /// it, and they are coloured too.
+    fn image_strip(buffer: &ratatui::buffer::Buffer, pane: Rect) -> Vec<Vec<(String, String)>> {
+        let mut strip = Vec::new();
+        for y in pane.top()..pane.bottom() {
+            let row: Vec<(String, String)> = (pane.left()..pane.right())
+                .filter(|x| buffer[(*x, y)].fg != Color::Reset)
+                .map(|x| {
+                    let cell = &buffer[(x, y)];
+                    (cell.symbol().to_string(), format!("{:?}", cell.fg))
+                })
+                .collect();
+            if !row.is_empty() {
+                strip.push(row);
+            }
+        }
+        strip
+    }
+
+    /// The document row the image starts at.
+    fn image_row(app: &TuiApp) -> usize {
+        let mut row = 0;
+        for element in &app.rendered {
+            if matches!(element, ContentElement::Image { .. }) {
+                return row;
+            }
+            row += element.row_height();
+        }
+        panic!("the document holds no image");
+    }
+
+    #[test]
+    fn a_scrolled_image_is_clipped_from_the_top_and_not_frozen() {
+        // The image used to be fitted to whatever was left of the pane, so
+        // scrolling squeezed the whole picture into the visible strip and
+        // then pinned it to the top of the pane. It must now be a window over
+        // a picture of a fixed size: the rows that stay visible are the rows
+        // the image had before the scroll.
+        let picker = Picker::halfblocks();
+        // The image, then enough text for the document to be scrollable.
+        let tail = (0..12)
+            .map(|i| format!("line {i}\n"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let doc = format!("![gradient]({})\n\n{tail}\n", gradient_png_data_uri());
+        let mut app = app_for_drawing_with_picker(&doc, Some(picker));
+
+        let (width, height) = (80u16, 10u16);
+        let pane = content_pane(width, height);
+
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| ui(f, &mut app)).unwrap();
+        let top = image_strip(terminal.backend().buffer(), pane);
+        assert!(!top.is_empty(), "the image must be drawn");
+
+        // Scroll three rows into the image.
+        app.scroll_offset = 3;
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| ui(f, &mut app)).unwrap();
+        let scrolled = image_strip(terminal.backend().buffer(), pane);
+        assert!(
+            !scrolled.is_empty(),
+            "the image must still be drawn once it is scrolled into"
+        );
+
+        let overlap = scrolled.len().min(top.len().saturating_sub(3));
+        assert!(
+            overlap > 0,
+            "the image must still be visible after the scroll"
+        );
+        assert_eq!(
+            top[3..3 + overlap],
+            scrolled[..overlap],
+            "the image must move up with the document: what is left of it is the \
+             tail of what was there before"
+        );
+    }
+
+    #[test]
+    fn an_image_entering_the_pane_is_not_refitted_to_the_visible_strip() {
+        // The image used to be fitted to the strip of the pane that was left
+        // for it, so the whole picture was squeezed into that strip and
+        // changed shape as the strip grew. It must now be drawn at its own
+        // size and clipped by the pane.
+        let picker = Picker::halfblocks();
+        let text = (0..12)
+            .map(|i| format!("line {i}\n"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let doc = format!("{text}\n![gradient]({})\n", gradient_png_data_uri());
+        let mut app = app_for_drawing_with_picker(&doc, Some(picker));
+
+        let (width, height) = (80u16, 10u16);
+        let pane = content_pane(width, height);
+        let row = image_row(&app);
+        assert!(row >= 5, "the image must start below the pane: {row}");
+
+        // Three rows of the image visible at the bottom of the pane.
+        app.scroll_offset = row - 5;
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| ui(f, &mut app)).unwrap();
+        let narrow = image_strip(terminal.backend().buffer(), pane);
+        assert!(!narrow.is_empty(), "the image must reach the pane");
+
+        // Five rows of the image visible: the strip grew downwards.
+        app.scroll_offset = row - 3;
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| ui(f, &mut app)).unwrap();
+        let wide = image_strip(terminal.backend().buffer(), pane);
+
+        assert_eq!(
+            narrow,
+            wide[..narrow.len()],
+            "the image must keep its size: the rows already visible must not change"
+        );
     }
 
     #[test]
@@ -2563,7 +2844,7 @@ mod tests {
         std::fs::write(&md_path, md).unwrap();
 
         // Build content elements (without a picker, images become placeholders OR succeed via rasterize)
-        let elements = build_content_elements(md, &md_path, &None);
+        let elements = build_content_elements(md, &md_path, &None, 0);
 
         // Should have parsed lines including the image reference
         // Without a picker, SVG falls back to placeholder — but the markdown parser should find it
@@ -2808,7 +3089,7 @@ mod tests {
     fn wrapped_lines_count_towards_the_scroll_height() {
         let md = "a bb ccc dddd eeeee ffffff ggggggg hhhhhhhh iiiiiiiii jjjjjjjjjj\n";
         let path = std::path::PathBuf::from("/tmp/mdr_wrap_height.md");
-        let mut elements = build_content_elements(md, &path, &None);
+        let mut elements = build_content_elements(md, &path, &None, 0);
         let unwrapped = total_content_rows(&elements);
         rewrap_elements(&mut elements, 20);
         let wrapped = total_content_rows(&elements);
@@ -2822,7 +3103,7 @@ mod tests {
     fn search_offsets_follow_the_wrapped_layout() {
         let md = "aaaa bbbb cccc dddd eeee ffff gggg hhhh\n\nneedle\n";
         let path = std::path::PathBuf::from("/tmp/mdr_wrap_search.md");
-        let mut elements = build_content_elements(md, &path, &None);
+        let mut elements = build_content_elements(md, &path, &None, 0);
         rewrap_elements(&mut elements, 12);
 
         let matches = compute_search_matches(&elements, "needle");
@@ -2933,7 +3214,7 @@ mod tests {
         // Without a picker, mermaid should fall back to code block display
         let md = "```mermaid\ngraph LR\n  A-->B\n```\n";
         let md_path = std::path::PathBuf::from("/tmp/test_mermaid.md");
-        let elements = build_content_elements(md, &md_path, &None);
+        let elements = build_content_elements(md, &md_path, &None, 0);
 
         // Without picker, mermaid rendering should either produce TextLines (fallback)
         // or ImagePlaceholder - but NOT be empty
@@ -2980,6 +3261,7 @@ mod tests {
             "See [the other page](other.md) for more.\n",
             &PathBuf::from("docs/t.md"),
             &None,
+            0,
         );
         let first = row_text(&elements, 0);
         assert!(
@@ -3010,6 +3292,7 @@ mod tests {
             "[abcdefghij](notes/other.md)\n\nend\n",
             &PathBuf::from("docs/t.md"),
             &None,
+            0,
         );
         assert!(
             row_text(&elements, 0).starts_with("abcdefghij"),
@@ -3049,6 +3332,7 @@ mod tests {
             "Read [the docs](https://example.com/mdr).\n",
             &PathBuf::from("t.md"),
             &None,
+            0,
         );
         let row = row_text(&elements, 0);
         let at = row.find("docs").expect("docs");
@@ -3063,7 +3347,7 @@ mod tests {
     #[test]
     fn a_fragment_link_scrolls_to_the_heading_above_it() {
         let md = "# Hello\n\n[down](#hello)\n";
-        let elements = build_content_elements(md, &PathBuf::from("t.md"), &None);
+        let elements = build_content_elements(md, &PathBuf::from("t.md"), &None, 0);
         let toc = toc::extract_toc(md);
         assert_eq!(toc[0].anchor, "hello");
 
@@ -3087,7 +3371,7 @@ mod tests {
     #[test]
     fn a_list_marker_is_not_part_of_the_link() {
         let elements =
-            build_content_elements("- [item](./a.md)\n", &PathBuf::from("docs/t.md"), &None);
+            build_content_elements("- [item](./a.md)\n", &PathBuf::from("docs/t.md"), &None, 0);
         let row = row_text(&elements, 0);
         assert!(row.starts_with("• "), "{row:?}");
         assert_eq!(link_under(&elements, 0, 0), None);
