@@ -1325,6 +1325,7 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                 current_match: 0,
                 toc_visible: true,
                 focus_search: false,
+                content_width: crate::core::content_width(),
             }))
         }),
     )
@@ -1530,6 +1531,11 @@ struct MdrApp {
     /// Set when Cmd/Ctrl+F opens the search, so the field takes focus on the
     /// next frame it is shown.
     focus_search: bool,
+    /// The cap on the document column, when the config file sets one.
+    ///
+    /// It is read once, here: the cap is a setting, and the document follows
+    /// the window when there is none (#73).
+    content_width: Option<f32>,
 }
 
 impl eframe::App for MdrApp {
@@ -1760,7 +1766,13 @@ impl eframe::App for MdrApp {
                 // a line that runs the width of a wide monitor is hard to come
                 // back from at the end of it. Without this a code block was
                 // stretched to the window and prose ran edge to edge.
-                ui.set_max_width(crate::core::content_width().min(ui.available_width()));
+                // The cap is opt-in: without one, the column takes the width
+                // of the pane, and the document follows the window (#73).
+                let column_width = match self.content_width {
+                    Some(cap) => cap.min(ui.available_width()),
+                    None => ui.available_width(),
+                };
+                ui.set_max_width(column_width);
                 for (i, section) in self.sections.iter().enumerate() {
                     // Place an invisible anchor widget before the section
                     let response = ui.allocate_response(egui::vec2(0.0, 0.0), egui::Sense::hover());
@@ -3587,6 +3599,100 @@ mod tests {
                 std::path::Path::new("/docs/page.md")
             ),
             crate::core::links::NavDecision::OpenExternally("https://example.com".into())
+        );
+    }
+
+    /// Draw one frame at the given window width, and report the text lines.
+    ///
+    /// The lines and the width of the widest one say how the document was
+    /// laid out: a narrower window has to fold the text further.
+    fn render_at_width(app: &mut MdrApp, ctx: &egui::Context, width: f32) -> (usize, f32) {
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(width, 600.0),
+        ));
+        input.viewport_id = egui::ViewportId::ROOT;
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+        output.textures_delta.clear();
+
+        let mut lines = 0usize;
+        let mut widest = 0.0f32;
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Text(text) = &clipped.shape {
+                lines += text.galley.rows.len();
+                widest = widest.max(text.galley.size().x);
+            }
+        }
+        (lines, widest)
+    }
+
+    /// An app with a document long enough to fill a column.
+    fn probe_app() -> MdrApp {
+        let markdown = "# Title\n\nLorem ipsum dolor sit amet, consectetur adipiscing \
+                        elit, sed do eiusmod tempor incididunt ut labore et dolore \
+                        magna aliqua.\n";
+        let (has_preamble, sections) = split_by_headings(markdown);
+        MdrApp {
+            markdown: markdown.to_string(),
+            sections,
+            has_preamble,
+            caches: Vec::new(),
+            file_path: PathBuf::from("/tmp/mdr-probe.md"),
+            base_dir: PathBuf::from("/tmp"),
+            watch: Watch::idle(),
+            toc_entries: Vec::new(),
+            scroll_to_section: None,
+            search_active: false,
+            search_query: String::new(),
+            search_section_matches: Vec::new(),
+            current_match: 0,
+            toc_visible: true,
+            focus_search: false,
+            content_width: None,
+        }
+    }
+
+    #[test]
+    fn the_document_follows_the_window_width() {
+        // The window width is read again on every frame, so the document
+        // reflows when the window changes. This is the guard for that: it
+        // passes today, and it fails if the width is ever frozen.
+        let mut app = probe_app();
+        let ctx = egui::Context::default();
+        let (wide_lines, wide_width) = render_at_width(&mut app, &ctx, 800.0);
+        let (narrow_lines, narrow_width) = render_at_width(&mut app, &ctx, 400.0);
+
+        assert!(
+            narrow_lines > wide_lines,
+            "the text did not reflow: {wide_lines} lines at 800px, {narrow_lines} lines at 400px"
+        );
+        assert!(
+            narrow_width < wide_width,
+            "the column did not shrink: {wide_width} at 800px, {narrow_width} at 400px"
+        );
+    }
+
+    #[test]
+    fn a_cap_stops_the_document_column() {
+        // `content-width` in the config file caps the column. Without one,
+        // the column takes the width of the pane, and the document follows
+        // the window (#73).
+        let mut app = probe_app();
+        let ctx = egui::Context::default();
+
+        let (_, uncapped) = render_at_width(&mut app, &ctx, 800.0);
+        app.content_width = Some(300.0);
+        let (_, capped) = render_at_width(&mut app, &ctx, 800.0);
+
+        assert!(
+            capped <= 300.0,
+            "the cap must stop the column: {capped} points"
+        );
+        assert!(
+            uncapped > 300.0,
+            "without a cap the column takes the pane: {uncapped} points"
         );
     }
 
