@@ -5,6 +5,42 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-15
+
+The document column follows the window again, the images in the terminal are
+clipped instead of being re-fitted, and a key press acts once on Windows.
+
+### Changed
+
+- **The cap on the document column is opt-in** (#73). The column was capped at
+  900 points in `gui` and `web`, and the cap is what a reader could not get
+  past: the column stopped growing above about 1136 points of window, so
+  widening the window changed nothing — and the window opens at 1100×900, just
+  under the cap, so the first enlargement gained about 4 % and then nothing.
+  `content-width` in the config file still caps the column; without it, the
+  column takes the width of the pane, so the document follows the window.
+
+### Fixed
+
+- **A key press acts once, not twice, in the terminal on Windows** (#83).
+  crossterm delivers a release event for every key it reads on Windows, and
+  the terminal backend matched on the key code alone, so the release of a key
+  replayed the action its press had already performed: `j` scrolled twice, `q`
+  quit, the search bar took two characters. Only a press and a repeat act
+  now — a repeat still acts, so holding a key down keeps scrolling.
+
+- **An image in the terminal is clipped, not re-fitted** (#13). Scrolling past
+  an image squeezed it into whatever was left of the pane: the picture
+  changed shape as the strip grew, and stayed pinned to the top of the pane
+  instead of scrolling. The image is now drawn at its own size and clipped by
+  the pane, so the rows that stay visible are the rows the image had before
+  the scroll. A side effect worth having: each scroll step used to re-encode
+  the whole image.
+
+  The height an image takes in the document is now the height it is drawn at.
+  The two used to differ, which left a hole under the image and made the
+  scroll offsets wrong.
+
 ## [0.7.1] - 2026-12-09
 
 ### Security
@@ -805,6 +841,7 @@ an empty one. Fixed in the tests; the product code was correct.
 - TOC scroll navigation in egui backend
 - Mermaid rendering robustness in egui backend
 
+[0.8.0]: https://github.com/CleverCloud/mdr/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/CleverCloud/mdr/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/CleverCloud/mdr/compare/v0.6.1...v0.7.0
 [0.3.2]: https://github.com/CleverCloud/mdr/compare/v0.3.1...v0.3.2
