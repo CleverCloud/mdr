@@ -338,8 +338,13 @@ backend auto      // auto, gui, tui or web
 verbose #true     // same as -v
 offline #true     // same as --offline
 theme "auto"      // auto, dark or light
-content-width 900 // widest the document column is drawn in gui and web
+content-width 900 // optional: caps the document column in gui and web
 ```
+
+`content-width` is the only one that is not there by default: without it, the
+document column takes the width of the window, so it follows the window when
+it is resized. Set it when a line that runs the width of a wide monitor is
+hard to come back from at the end of it.
 
 ## Mermaid Support
 
