@@ -3607,12 +3607,14 @@ mod tests {
     /// The lines and the width of the widest one say how the document was
     /// laid out: a narrower window has to fold the text further.
     fn render_at_width(app: &mut MdrApp, ctx: &egui::Context, width: f32) -> (usize, f32) {
-        let mut input = egui::RawInput::default();
-        input.screen_rect = Some(egui::Rect::from_min_size(
-            egui::pos2(0.0, 0.0),
-            egui::vec2(width, 600.0),
-        ));
-        input.viewport_id = egui::ViewportId::ROOT;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(width, 600.0),
+            )),
+            viewport_id: egui::ViewportId::ROOT,
+            ..Default::default()
+        };
         let mut frame = eframe::Frame::_new_kittest();
         let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
         output.textures_delta.clear();
