@@ -179,6 +179,16 @@ mod tests {
 
         let watch = watch_file(&file).unwrap();
         let rx = watch.changes();
+
+        // The file was written before the watch started, and macOS reports
+        // that write late -- sometimes after the drain, which is what made
+        // this test fail now and then. Writing it again and waiting for
+        // that event empties the queue of anything older: the watcher
+        // delivers in order, so once this one is through, the only thing
+        // that can wake the viewer is a neighbour.
+        std::fs::write(&file, "# one\n").unwrap();
+        rx.recv_timeout(PATIENCE)
+            .expect("the write to the watched file must be reported");
         drain(rx);
 
         std::fs::write(dir.path().join("other.md"), "# unrelated\n").unwrap();
