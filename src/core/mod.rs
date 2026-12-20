@@ -130,6 +130,36 @@ impl Theme {
 
 static THEME: AtomicU8 = AtomicU8::new(0);
 
+/// The zoom factors mdr accepts: a quarter of the normal size to five times
+/// it. Outside that, the window is either unreadable or unusable.
+pub const MIN_ZOOM: f32 = 0.25;
+pub const MAX_ZOOM: f32 = 5.0;
+
+/// Whether `zoom` is a factor mdr can render at.
+pub fn is_valid_zoom(zoom: f32) -> bool {
+    zoom.is_finite() && (MIN_ZOOM..=MAX_ZOOM).contains(&zoom)
+}
+
+/// The zoom the graphical backends render at, as `f32` bits: there is no
+/// atomic float.
+///
+/// 1.0 is the normal size. The zoom scales the text *and* the column it is
+/// drawn in, so the number of characters on a line stays the same.
+static ZOOM: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+
+/// Set the zoom the graphical backends render at.
+///
+/// The terminal owns its font size, so the zoom is for `gui` and `web`.
+pub fn set_zoom(zoom: f32) {
+    ZOOM.store(zoom.to_bits(), Ordering::Relaxed);
+}
+
+/// The zoom the graphical backends render at.
+#[cfg(any(feature = "egui-backend", feature = "webview-backend"))]
+pub fn zoom() -> f32 {
+    f32::from_bits(ZOOM.load(Ordering::Relaxed))
+}
+
 pub fn set_theme(theme: Theme) {
     THEME.store(
         match theme {

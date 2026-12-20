@@ -87,10 +87,14 @@ pub fn github_css() -> String {
         })
         .collect();
 
+    // The zoom scales the text, and the column with it: the number of
+    // characters on a line stays the same.
+    let zoom = crate::core::zoom();
+
     // The cap on the document column is opt-in: without one, the column
     // takes the width of the pane and the document follows the window.
     let cap = match crate::core::content_width() {
-        Some(width) => format!(".content {{ max-width: {width}px; }}\n"),
+        Some(width) => format!(".content {{ max-width: {}px; }}\n", width * zoom),
         None => String::new(),
     };
 
@@ -101,7 +105,7 @@ pub fn github_css() -> String {
          --line-height: {line}; }}\n{headings}{rest}{cap}",
         dark = variables(&style::DARK),
         light = variables(&style::LIGHT),
-        base = style::BASE_FONT_SIZE,
+        base = style::BASE_FONT_SIZE * zoom,
         code = style::CODE_FONT_SCALE * 100.0,
         line = style::LINE_HEIGHT,
         rest = STATIC_CSS,
@@ -304,6 +308,25 @@ mark.search-highlight.current { background: #ffd33d; color: #000; }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- github_css tests ---
+
+    #[test]
+    fn the_base_font_size_follows_the_zoom() {
+        // The zoom scales the text, and the column with it, so the number of
+        // characters on a line stays the same.
+        crate::core::set_zoom(1.5);
+        let css = github_css();
+        crate::core::set_zoom(1.0);
+
+        assert!(
+            css.contains("--base-font-size: 24px"),
+            "the base font size must follow the zoom, got: {}",
+            css.lines()
+                .find(|line| line.contains("base-font-size"))
+                .unwrap_or("")
+        );
+    }
 
     // --- add_heading_ids tests ---
 
