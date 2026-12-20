@@ -258,6 +258,10 @@ themes stay legible whatever the terminal is set to.
   palette; in `tui` the terminal owns its own colours, so it selects the syntax
   highlighting of code blocks and nothing more. `t` flips the scheme live in
   every backend
+- **Zoom** — `--zoom 1.5` (or `zoom` in the config file) draws the text half
+  again as big in `gui` and `web`, between a quarter and five times the normal
+  size. The column grows with it, so the same number of characters fits on a
+  line. The terminal owns its font size, so the zoom does nothing in `tui`
 - **YAML front matter** — recognised as metadata, so it is neither rendered nor listed in the TOC
 - **Unique heading anchors** — repeated headings get `setup`, `setup-1`, … as GitHub does
 
@@ -339,6 +343,7 @@ verbose #true     // same as -v
 offline #true     // same as --offline
 theme "auto"      // auto, dark or light
 content-width 900 // optional: caps the document column in gui and web
+zoom 1.0          // optional: the size the text is drawn at in gui and web
 ```
 
 `content-width` is the only one that is not there by default: without it, the

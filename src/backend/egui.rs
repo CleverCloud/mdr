@@ -1326,6 +1326,7 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                 toc_visible: true,
                 focus_search: false,
                 content_width: crate::core::content_width(),
+                zoom: crate::core::zoom(),
             }))
         }),
     )
@@ -1536,6 +1537,8 @@ struct MdrApp {
     /// It is read once, here: the cap is a setting, and the document follows
     /// the window when there is none (#73).
     content_width: Option<f32>,
+    /// The factor the text is drawn at: 1.0 is the normal size.
+    zoom: f32,
 }
 
 impl eframe::App for MdrApp {
@@ -1544,6 +1547,11 @@ impl eframe::App for MdrApp {
 
         // Ensure text in labels is selectable and copyable (Cmd+C / Ctrl+C)
         ctx.global_style_mut(|s| s.interaction.selectable_labels = true);
+
+        // The zoom scales the whole interface, so the text is bigger in
+        // pixels while the layout keeps its measure: the same number of
+        // characters fits on a line.
+        ctx.set_zoom_factor(self.zoom);
 
         // Check for file changes
         if self.watch.changes().try_recv().is_ok() {
@@ -3653,6 +3661,7 @@ mod tests {
             toc_visible: true,
             focus_search: false,
             content_width: None,
+            zoom: 1.0,
         }
     }
 
@@ -3674,6 +3683,19 @@ mod tests {
             narrow_width < wide_width,
             "the column did not shrink: {wide_width} at 800px, {narrow_width} at 400px"
         );
+    }
+
+    #[test]
+    fn the_zoom_reaches_the_interface() {
+        let mut app = probe_app();
+        app.zoom = 1.5;
+        let ctx = egui::Context::default();
+        // egui applies a new zoom factor at the start of the next pass, so
+        // that the window does not jitter: two frames, then the zoom is there.
+        render_at_width(&mut app, &ctx, 800.0);
+        render_at_width(&mut app, &ctx, 800.0);
+
+        assert_eq!(ctx.zoom_factor(), 1.5, "the zoom must reach egui");
     }
 
     #[test]

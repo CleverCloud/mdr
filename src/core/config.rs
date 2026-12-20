@@ -407,6 +407,29 @@ mod tests {
     }
 
     #[test]
+    fn load_parses_zoom() {
+        let path = tmp_config("zoom", "zoom 1.5\n");
+        assert_eq!(load(&path).unwrap().zoom, Some(1.5));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_zoom_that_is_out_of_range_is_ignored() {
+        for (name, content) in [
+            ("zoom_zero", "zoom 0\n"),
+            ("zoom_negative", "zoom -1\n"),
+            ("zoom_too_small", "zoom 0.1\n"),
+            ("zoom_too_big", "zoom 100\n"),
+            ("zoom_string", "zoom \"big\"\n"),
+            ("zoom_bare", "zoom\n"),
+        ] {
+            let path = tmp_config(name, content);
+            assert_eq!(load(&path).unwrap().zoom, None, "{content}");
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
     fn load_returns_defaults_for_missing_file() {
         let path = PathBuf::from("/nonexistent/mdr_no_such_config.kdl");
         let cfg = load(&path).unwrap();
@@ -622,6 +645,8 @@ pub struct Config {
     pub theme: Option<String>,
     /// Widest the document column is drawn in `gui` and `web`, in points.
     pub content_width: Option<f32>,
+    /// The factor `gui` and `web` render the text at: 1.0 is the normal size.
+    pub zoom: Option<f32>,
 }
 
 const DEFAULT_CONFIG: &str = "\
@@ -644,6 +669,12 @@ backend auto
 // Widest the document column is drawn in gui and web, in points. A value
 // wider than the window fills it.
 // content-width 900
+
+// The factor the text is drawn at in gui and web: 1.0 is the normal size,
+// 1.5 is half again as big. The column grows with it, so the number of
+// characters on a line stays the same. The terminal owns its font size, so
+// this does nothing in tui.
+// zoom 1.0
 ";
 
 const FILE_NAME: &str = "config.kdl";
@@ -1110,6 +1141,21 @@ pub fn load(path: &PathBuf) -> Result<Config, Box<dyn std::error::Error>> {
                 match width {
                     Some(w) if w.is_finite() && w > 0.0 => cfg.content_width = Some(w as f32),
                     _ => eprintln!("mdr: content-width expects a positive number, ignoring it"),
+                }
+            }
+            "zoom" => {
+                let factor = match node.get(0) {
+                    Some(kdl::KdlValue::Integer(i)) => Some(*i as f64),
+                    Some(kdl::KdlValue::Float(f)) => Some(*f),
+                    _ => None,
+                };
+                match factor {
+                    Some(z) if crate::core::is_valid_zoom(z as f32) => cfg.zoom = Some(z as f32),
+                    _ => eprintln!(
+                        "mdr: zoom expects a number between {} and {}, ignoring it",
+                        crate::core::MIN_ZOOM,
+                        crate::core::MAX_ZOOM
+                    ),
                 }
             }
             "offline" => {

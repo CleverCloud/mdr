@@ -54,6 +54,10 @@ struct Cli {
     /// Enable verbose logging (image resolution, mermaid rendering, etc.)
     #[arg(short, long)]
     verbose: bool,
+
+    /// Zoom factor for the text: 1.0 is the normal size, 1.5 half again as big
+    #[arg(long, value_name = "FACTOR", value_parser = parse_zoom)]
+    zoom: Option<f32>,
 }
 
 /// Whether this binary was built with the backend `name` (`auto` always is).
@@ -116,6 +120,17 @@ fn parse_theme(s: &str) -> Result<String, String> {
         Some(_) => Ok(s.to_string()),
         None => Err(format!(
             "unknown theme '{s}', expected 'auto', 'dark' or 'light'"
+        )),
+    }
+}
+
+fn parse_zoom(s: &str) -> Result<f32, String> {
+    match s.parse::<f32>() {
+        Ok(zoom) if core::is_valid_zoom(zoom) => Ok(zoom),
+        _ => Err(format!(
+            "invalid zoom '{s}', expected a number between {} and {}",
+            core::MIN_ZOOM,
+            core::MAX_ZOOM
         )),
     }
 }
@@ -389,6 +404,7 @@ fn run(tmp_file: &mut Option<PathBuf>) -> i32 {
     }
     core::set_offline(cli.offline || cfg.offline.unwrap_or(false));
     core::set_content_width(cfg.content_width);
+    core::set_zoom(cli.zoom.or(cfg.zoom).unwrap_or(1.0));
     core::set_theme(
         cli.theme
             .as_deref()
@@ -618,6 +634,19 @@ mod tests {
             Some("web")
         );
         assert!(Cli::try_parse_from(["mdr", "-v", "f.md"]).unwrap().verbose);
+    }
+
+    #[test]
+    fn cli_parses_and_validates_the_zoom_flag() {
+        let cli = Cli::try_parse_from(["mdr", "--zoom", "1.5", "f.md"]).unwrap();
+        assert_eq!(cli.zoom, Some(1.5));
+        for bad in ["0", "-1", "100", "big"] {
+            assert!(
+                Cli::try_parse_from(["mdr", "--zoom", bad, "f.md"]).is_err(),
+                "--zoom {bad} should be refused"
+            );
+        }
+        assert!(Cli::try_parse_from(["mdr", "f.md"]).unwrap().zoom.is_none());
     }
 
     #[test]
