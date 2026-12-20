@@ -58,6 +58,10 @@ struct Cli {
     /// Zoom factor for the text: 1.0 is the normal size, 1.5 half again as big
     #[arg(long, value_name = "FACTOR", value_parser = parse_zoom)]
     zoom: Option<f32>,
+
+    /// A stylesheet of your own, added to the one mdr writes in web
+    #[arg(long, value_name = "PATH")]
+    style: Option<PathBuf>,
 }
 
 /// Whether this binary was built with the backend `name` (`auto` always is).
@@ -132,6 +136,26 @@ fn parse_zoom(s: &str) -> Result<f32, String> {
             core::MIN_ZOOM,
             core::MAX_ZOOM
         )),
+    }
+}
+
+/// The stylesheet of the reader, and where it is looked for.
+///
+/// The command line wins, then the `style` key of the configuration file,
+/// then a `style.css` next to that file. A path in the configuration file is
+/// relative to it; a path on the command line is relative to the directory
+/// mdr was started from, like `--config`.
+fn custom_css_path(cli: Option<&Path>, config: Option<&str>, config_dir: &Path) -> PathBuf {
+    match cli {
+        Some(path) => path.to_path_buf(),
+        None => {
+            let path = PathBuf::from(config.unwrap_or("style.css"));
+            if path.is_absolute() {
+                path
+            } else {
+                config_dir.join(path)
+            }
+        }
     }
 }
 
@@ -405,6 +429,21 @@ fn run(tmp_file: &mut Option<PathBuf>) -> i32 {
     core::set_offline(cli.offline || cfg.offline.unwrap_or(false));
     core::set_content_width(cfg.content_width);
     core::set_zoom(cli.zoom.or(cfg.zoom).unwrap_or(1.0));
+
+    // The stylesheet of the reader, if there is one. It is read once, here:
+    // the page is written again on every reload, and the file does not change
+    // under a running mdr.
+    let config_dir = cfg_path.parent().unwrap_or_else(|| Path::new("."));
+    let style_path = custom_css_path(cli.style.as_deref(), cfg.style.as_deref(), config_dir);
+    match std::fs::read_to_string(&style_path) {
+        Ok(css) => core::set_custom_css(css),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if cli.style.is_some() || cfg.style.is_some() {
+                eprintln!("mdr: no stylesheet at {}", style_path.display());
+            }
+        }
+        Err(e) => eprintln!("mdr: cannot read {}: {e}", style_path.display()),
+    }
     core::set_theme(
         cli.theme
             .as_deref()

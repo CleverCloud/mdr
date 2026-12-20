@@ -1042,9 +1042,14 @@ document.querySelector('.sidebar').addEventListener('click', function(e) {{
 </script>
 {shortcuts_help}
 <script>{keyboard_script}</script>
+{custom_css}
 </body>
 </html>"#,
         css = github_css(),
+        custom_css = match crate::core::custom_css() {
+            Some(css) => format!("<style>\n{css}\n</style>"),
+            None => String::new(),
+        },
         toc = toc_html,
         body = body,
         highlight_script = highlight_script,
@@ -1505,6 +1510,24 @@ mod tests {
         assert!(
             html.contains("<a href=\"#x\">x &lt;script&gt;alert(1)&lt;/script&gt;</a>"),
             "{html}"
+        );
+    }
+
+    #[test]
+    fn the_readers_own_stylesheet_is_in_the_page() {
+        // It is added after mdr's own stylesheets, so it has the last word.
+        crate::core::set_custom_css(".content { color: red; }".to_string());
+        let html = build_page("# hi\n", &[], crate::core::Theme::Dark, false);
+
+        assert!(
+            html.contains("<style>\n.content { color: red; }\n</style>"),
+            "the stylesheet of the reader must be in the page"
+        );
+        let custom = html.find(".content { color: red; }").unwrap();
+        let highlight = html.find("hljs").unwrap_or(0);
+        assert!(
+            custom > highlight,
+            "the stylesheet of the reader must come after mdr's own"
         );
     }
 

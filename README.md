@@ -262,6 +262,9 @@ themes stay legible whatever the terminal is set to.
   again as big in `gui` and `web`, between a quarter and five times the normal
   size. The column grows with it, so the same number of characters fits on a
   line. The terminal owns its font size, so the zoom does nothing in `tui`
+- **A stylesheet of your own** — `--style custom.css` (or `style` in the
+  config file, or a `style.css` next to it) is added to the one mdr writes in
+  `web`, after it, so it has the last word
 - **YAML front matter** — recognised as metadata, so it is neither rendered nor listed in the TOC
 - **Unique heading anchors** — repeated headings get `setup`, `setup-1`, … as GitHub does
 
@@ -344,12 +347,20 @@ offline #true     // same as --offline
 theme "auto"      // auto, dark or light
 content-width 900 // optional: caps the document column in gui and web
 zoom 1.0          // optional: the size the text is drawn at in gui and web
+style "custom.css" // optional: a stylesheet of your own, for web
 ```
 
 `content-width` is the only one that is not there by default: without it, the
 document column takes the width of the window, so it follows the window when
 it is resized. Set it when a line that runs the width of a wide monitor is
 hard to come back from at the end of it.
+
+`style` names a stylesheet of your own, added to the one mdr writes in `web`
+— after it, so it has the last word. The path is relative to the
+configuration file, and a `style.css` next to it is used without the key.
+`--style` takes one on the command line, relative to the directory mdr was
+started from. It is the reader's own file, read with the same trust as the
+configuration itself.
 
 ## Mermaid Support
 
