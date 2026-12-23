@@ -21,6 +21,7 @@ Most developers end up previewing Markdown in VS Code, pasting into a browser, o
 - **Live reload** — edit your file or let your AI tool regenerate it, see changes instantly
 - **In-document search** — Ctrl+F / `/` to find text across all backends
 - **Fully keyboard-driven** — every backend quits, scrolls, searches and navigates from the keyboard
+- **A directory of documents** — `mdr ./docs/` opens the first one and lists them all in the sidebar, above the table of contents; clicking one opens it in the window, and a document added to the directory shows up without a restart (`gui` for now)
 
 ## Backends
 
