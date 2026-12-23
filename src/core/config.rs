@@ -430,6 +430,22 @@ mod tests {
     }
 
     #[test]
+    fn load_parses_the_style_path() {
+        let path = tmp_config("style", "style \"custom.css\"\n");
+        assert_eq!(load(&path).unwrap().style.as_deref(), Some("custom.css"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_style_that_is_not_a_path_is_ignored() {
+        for (name, content) in [("style_number", "style 12\n"), ("style_bare", "style\n")] {
+            let path = tmp_config(name, content);
+            assert_eq!(load(&path).unwrap().style, None, "{content}");
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
     fn load_returns_defaults_for_missing_file() {
         let path = PathBuf::from("/nonexistent/mdr_no_such_config.kdl");
         let cfg = load(&path).unwrap();
@@ -647,6 +663,8 @@ pub struct Config {
     pub content_width: Option<f32>,
     /// The factor `gui` and `web` render the text at: 1.0 is the normal size.
     pub zoom: Option<f32>,
+    /// A stylesheet of the reader's own, added to the one mdr writes.
+    pub style: Option<String>,
 }
 
 const DEFAULT_CONFIG: &str = "\
@@ -675,6 +693,10 @@ backend auto
 // characters on a line stays the same. The terminal owns its font size, so
 // this does nothing in tui.
 // zoom 1.0
+
+// A stylesheet of your own, added to the one mdr writes in web. The path is
+// relative to this file. Without it, a style.css next to this file is used.
+// style \"custom.css\"
 ";
 
 const FILE_NAME: &str = "config.kdl";
@@ -1141,6 +1163,13 @@ pub fn load(path: &PathBuf) -> Result<Config, Box<dyn std::error::Error>> {
                 match width {
                     Some(w) if w.is_finite() && w > 0.0 => cfg.content_width = Some(w as f32),
                     _ => eprintln!("mdr: content-width expects a positive number, ignoring it"),
+                }
+            }
+            "style" => {
+                if let Some(kdl::KdlValue::String(path)) = node.get(0) {
+                    cfg.style = Some(path.clone());
+                } else {
+                    eprintln!("mdr: style expects the path of a stylesheet, ignoring it");
                 }
             }
             "zoom" => {

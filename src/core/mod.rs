@@ -93,6 +93,24 @@ pub fn content_width() -> Option<f32> {
     }
 }
 
+/// The stylesheet the reader wrote for themselves, read once at startup.
+///
+/// It is added to the one mdr writes, after it, so it has the last word. The
+/// file is the reader's own: it is read from their configuration, with the
+/// same trust as the configuration itself.
+static CUSTOM_CSS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Set the stylesheet of the reader, read from their configuration.
+pub fn set_custom_css(css: String) {
+    let _ = CUSTOM_CSS.set(css);
+}
+
+/// The stylesheet of the reader, if they wrote one.
+#[cfg(feature = "webview-backend")]
+pub fn custom_css() -> Option<&'static str> {
+    CUSTOM_CSS.get().map(String::as_str)
+}
+
 /// Remote images above this size are refused.
 ///
 /// `core::net` (graphical backends) and the terminal reader share it, so a
