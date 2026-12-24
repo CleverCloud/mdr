@@ -470,6 +470,7 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         picker: None,
         picker_queried: false,
         content_width: 0,
+        content_height: 0,
         viewport: ContentViewport::default(),
         scroll_offset: 0,
         toc_selected: 0,
@@ -653,8 +654,12 @@ fn handle_key(app: &mut TuiApp, key: KeyEvent) {
                 app.scroll_offset = 0;
             }
             KeyCode::End | KeyCode::Char('G') => {
+                // The last *page*, not the last row: the offset is clamped to
+                // the last page on every frame, so an offset past it would
+                // sit there, and scrolling up would look like nothing
+                // happened until it fell below the clamp on its own (#100).
                 let total_rows = total_content_rows(&app.rendered);
-                app.scroll_offset = total_rows.saturating_sub(1);
+                app.scroll_offset = total_rows.saturating_sub(app.content_height);
             }
             KeyCode::Tab => {
                 app.focus_toc = !app.focus_toc;
@@ -705,6 +710,9 @@ struct TuiApp {
     /// Width the text is currently wrapped to, in columns. 0 until the first
     /// frame tells us how wide the content panel really is.
     content_width: usize,
+    /// Height of the content panel, in rows. 0 until the first frame tells
+    /// us how tall it really is: the last page of the document depends on it.
+    content_height: usize,
     /// Where the document was drawn on the last frame, and which document row
     /// sat at the top of that pane. A click is mapped through it.
     viewport: ContentViewport,
@@ -854,6 +862,9 @@ fn ui(f: &mut Frame, app: &mut TuiApp) {
     }
 
     let content_height = inner_area.height as usize;
+    // The last page of the document is the last row minus the height of the
+    // panel, so the height is part of what the keys need.
+    app.content_height = content_height;
     let total_rows = total_content_rows(&app.rendered);
     let max_scroll = total_rows.saturating_sub(content_height);
     let scroll = app.scroll_offset.min(max_scroll);
@@ -2480,6 +2491,7 @@ mod tests {
             picker: None,
             picker_queried: true,
             content_width: 0,
+            content_height: 0,
             viewport: ContentViewport::default(),
             scroll_offset: 0,
             toc_selected: 0,
@@ -2522,6 +2534,7 @@ mod tests {
             picker,
             picker_queried: true,
             content_width: 0,
+            content_height: 0,
             viewport: ContentViewport::default(),
             scroll_offset: 0,
             toc_selected: 0,
@@ -2599,6 +2612,49 @@ mod tests {
             row += element.row_height();
         }
         panic!("the document holds no image");
+    }
+
+    #[test]
+    fn scrolling_up_works_after_jumping_to_the_end() {
+        // `G` used to put the offset on the last *row* of the document,
+        // which is past the last *page*: the offset is clamped to the last
+        // page on every frame, so it sat there and scrolling up looked like
+        // nothing happened (#100).
+        // Blank lines between them: consecutive lines are one paragraph, and
+        // a paragraph shorter than the panel has nothing to scroll.
+        let content = (0..40).map(|i| format!("line {i}\n\n")).collect::<String>();
+        let mut app = app_for_drawing(&content);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 10)).unwrap();
+        terminal.draw(|f| ui(f, &mut app)).unwrap();
+
+        handle_key(
+            &mut app,
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('G'),
+                crossterm::event::KeyModifiers::NONE,
+            ),
+        );
+        terminal.draw(|f| ui(f, &mut app)).unwrap();
+        let bottom = app.viewport.scroll;
+        assert!(
+            bottom > 0,
+            "G must take the reader to the end of the document"
+        );
+
+        handle_key(
+            &mut app,
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('k'),
+                crossterm::event::KeyModifiers::NONE,
+            ),
+        );
+        terminal.draw(|f| ui(f, &mut app)).unwrap();
+
+        assert!(
+            app.viewport.scroll < bottom,
+            "scrolling up must move the view: {bottom} -> {}",
+            app.viewport.scroll
+        );
     }
 
     #[test]
