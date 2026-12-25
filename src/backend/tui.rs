@@ -563,6 +563,12 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
 /// windows"), so acting on releases ran every action twice (#83). A repeat
 /// still acts: holding a key down is how auto-repeat — and the kitty keyboard
 /// protocol — scrolls a document.
+/// How many rows a page of the document is.
+///
+/// The terminal decides how tall a page really is; this is the step the keys
+/// use, and half of it is the half-page step.
+const PAGE: usize = 20;
+
 fn handle_key(app: &mut TuiApp, key: KeyEvent) {
     if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
         return;
@@ -606,9 +612,6 @@ fn handle_key(app: &mut TuiApp, key: KeyEvent) {
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 app.should_quit = true;
             }
-            KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                app.search_mode = true;
-            }
             KeyCode::Char('/') => {
                 app.search_mode = true;
             }
@@ -645,10 +648,25 @@ fn handle_key(app: &mut TuiApp, key: KeyEvent) {
                 }
             }
             KeyCode::PageDown | KeyCode::Char(' ') => {
-                app.scroll_offset = app.scroll_offset.saturating_add(20);
+                app.scroll_offset = app.scroll_offset.saturating_add(PAGE);
             }
             KeyCode::PageUp => {
-                app.scroll_offset = app.scroll_offset.saturating_sub(20);
+                app.scroll_offset = app.scroll_offset.saturating_sub(PAGE);
+            }
+            // Half a page, the way Emacs and less scroll.
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.scroll_offset = app.scroll_offset.saturating_add(PAGE / 2);
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.scroll_offset = app.scroll_offset.saturating_sub(PAGE / 2);
+            }
+            // A page, the way less scrolls. `Ctrl+F` was the search here; it is
+            // now a page down, and `/` still opens the search.
+            KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.scroll_offset = app.scroll_offset.saturating_sub(PAGE);
+            }
+            KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.scroll_offset = app.scroll_offset.saturating_add(PAGE);
             }
             KeyCode::Home | KeyCode::Char('g') => {
                 app.scroll_offset = 0;
@@ -2614,6 +2632,33 @@ mod tests {
         panic!("the document holds no image");
     }
 
+    #[test]
+    fn the_page_and_half_page_keys_scroll_by_their_own_step() {
+        let mut app =
+            app_for_drawing("a\n\nb\n\nc\n\nd\n\ne\n\nf\n\ng\n\nh\n\ni\n\nj\n\nk\n\nl\n\nm\n\nn\n");
+        let key = |c: char, ctrl: bool| {
+            let mut modifiers = crossterm::event::KeyModifiers::NONE;
+            if ctrl {
+                modifiers |= crossterm::event::KeyModifiers::CONTROL;
+            }
+            crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Char(c), modifiers)
+        };
+
+        handle_key(&mut app, key('d', true));
+        assert_eq!(app.scroll_offset, 10, "Ctrl+D scrolls half a page down");
+
+        handle_key(&mut app, key('u', true));
+        assert_eq!(app.scroll_offset, 0, "Ctrl+U scrolls half a page up");
+
+        handle_key(&mut app, key('b', true));
+        assert_eq!(app.scroll_offset, 0, "Ctrl+B scrolls a page up");
+
+        handle_key(&mut app, key('f', true));
+        assert_eq!(app.scroll_offset, 20, "Ctrl+F scrolls a page down");
+
+        handle_key(&mut app, key(' ', false));
+        assert_eq!(app.scroll_offset, 40, "Space scrolls a page down");
+    }
     #[test]
     fn scrolling_up_works_after_jumping_to_the_end() {
         // `G` used to put the offset on the last *row* of the document,

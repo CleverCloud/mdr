@@ -210,13 +210,14 @@ page is not recoloured once it is on screen.
 | `q` / `Esc` / `Ctrl+C` | Quit |
 | `j` / `↓` | Scroll down |
 | `k` / `↑` | Scroll up |
-| `Space` / `PgDn` | Page down |
-| `PgUp` | Page up |
+| `Space` / `PgDn` / `Ctrl+F` | Page down |
+| `PgUp` / `Ctrl+B` | Page up |
+| `Ctrl+U` / `Ctrl+D` | Half a page up / down |
 | `g` / `Home` | Go to top |
 | `G` / `End` | Go to bottom |
 | `Tab` | Switch focus between TOC and content |
 | `Enter` | Navigate to selected TOC heading |
-| `/` or `Ctrl+F` | Open search |
+| `/` | Open search |
 | `n` | Next search match |
 | `N` | Previous search match |
 | `t` | Switch between the light and dark theme |
