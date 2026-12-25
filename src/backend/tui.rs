@@ -27,6 +27,9 @@ use crate::core::watcher::Watch;
 /// original text rather than on whatever the current width happens to be.
 struct WrappedText {
     source: Line<'static>,
+    /// The line of the source file this came from, 1-based. Zero when the
+    /// line has no source of its own.
+    number: usize,
     /// One entry per span of `source`. `None` is ordinary text.
     source_urls: Vec<Option<String>>,
     lines: Vec<Line<'static>>,
@@ -36,13 +39,14 @@ struct WrappedText {
 
 impl WrappedText {
     fn new(source: Line<'static>) -> Self {
-        Self::with_links(source, Vec::new())
+        Self::with_links(source, Vec::new(), 0)
     }
 
-    fn with_links(source: Line<'static>, urls: Vec<Option<String>>) -> Self {
+    fn with_links(source: Line<'static>, urls: Vec<Option<String>>, number: usize) -> Self {
         let (lines, line_urls) = wrap_linked(&source, &urls, 0);
         Self {
             source,
+            number,
             source_urls: urls,
             lines,
             line_urls,
@@ -471,6 +475,9 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         picker_queried: false,
         content_width: 0,
         content_height: 0,
+        line_numbers: false,
+        goto_mode: false,
+        goto_input: String::new(),
         viewport: ContentViewport::default(),
         scroll_offset: 0,
         toc_selected: 0,
@@ -563,6 +570,22 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
 /// windows"), so acting on releases ran every action twice (#83). A repeat
 /// still acts: holding a key down is how auto-repeat — and the kitty keyboard
 /// protocol — scrolls a document.
+/// The document row a line of the source file starts at.
+///
+/// The rows the elements before it take are the rows it starts after.
+fn row_of_source_line(elements: &[ContentElement], line: usize) -> Option<usize> {
+    let mut row = 0;
+    for element in elements {
+        if let ContentElement::TextLine(text) = element
+            && text.number == line
+        {
+            return Some(row);
+        }
+        row += element.row_height();
+    }
+    None
+}
+
 /// How many rows a page of the document is.
 ///
 /// The terminal decides how tall a page really is; this is the step the keys
@@ -571,6 +594,34 @@ const PAGE: usize = 20;
 
 fn handle_key(app: &mut TuiApp, key: KeyEvent) {
     if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+        return;
+    }
+
+    // A line number is being typed: every key goes to the prompt.
+    if app.goto_mode {
+        match key.code {
+            KeyCode::Esc => {
+                app.goto_mode = false;
+                app.goto_input.clear();
+            }
+            KeyCode::Enter => {
+                let wanted = app.goto_input.parse::<usize>().ok();
+                app.goto_mode = false;
+                app.goto_input.clear();
+                if let Some(line) = wanted
+                    && let Some(row) = row_of_source_line(&app.rendered, line)
+                {
+                    app.scroll_offset = row;
+                }
+            }
+            KeyCode::Backspace => {
+                app.goto_input.pop();
+            }
+            KeyCode::Char(c) if c.is_ascii_digit() => {
+                app.goto_input.push(c);
+            }
+            _ => {}
+        }
         return;
     }
 
@@ -614,6 +665,15 @@ fn handle_key(app: &mut TuiApp, key: KeyEvent) {
             }
             KeyCode::Char('/') => {
                 app.search_mode = true;
+            }
+            // A line number to jump to, the way less takes one.
+            KeyCode::Char(':') => {
+                app.goto_mode = true;
+                app.goto_input.clear();
+            }
+            // The source line numbers, in a gutter.
+            KeyCode::Char('l') => {
+                app.line_numbers = !app.line_numbers;
             }
             KeyCode::Char('n') => {
                 if !app.search_matches.is_empty() {
@@ -731,6 +791,12 @@ struct TuiApp {
     /// Height of the content panel, in rows. 0 until the first frame tells
     /// us how tall it really is: the last page of the document depends on it.
     content_height: usize,
+    /// Whether the source line numbers are drawn in a gutter.
+    line_numbers: bool,
+    /// Whether the reader is typing a line number to jump to.
+    goto_mode: bool,
+    /// The line number being typed.
+    goto_input: String,
     /// Where the document was drawn on the last frame, and which document row
     /// sat at the top of that pane. A click is mapped through it.
     viewport: ContentViewport,
@@ -866,13 +932,38 @@ fn ui(f: &mut Frame, app: &mut TuiApp) {
 
     // Fold the text to the panel width, and only when that width changes: the
     // wrapped height feeds every scroll offset below (#54).
-    if inner_area.width as usize != app.content_width {
-        app.content_width = inner_area.width as usize;
+    // The gutter, when the source line numbers are drawn: one column per
+    // digit of the last line of the file, and a space after it.
+    let gutter = if app.line_numbers {
+        let last = app
+            .rendered
+            .iter()
+            .filter_map(|element| match element {
+                ContentElement::TextLine(text) => Some(text.number),
+                _ => None,
+            })
+            .filter(|number| *number > 0)
+            .max()
+            .unwrap_or(1);
+        last.to_string().len() as u16 + 1
+    } else {
+        0
+    };
+    // The text gets what the gutter does not: it is wrapped to the width it
+    // really has.
+    let text_area = Rect {
+        x: inner_area.x + gutter,
+        width: inner_area.width.saturating_sub(gutter),
+        ..inner_area
+    };
+
+    if text_area.width as usize != app.content_width {
+        app.content_width = text_area.width as usize;
         rewrap_elements(&mut app.rendered, app.content_width);
         // The images are encoded for the width of the pane, so they are
         // encoded again for the new one. Their height changes with it, and
         // that height feeds the scroll offsets too.
-        reencode_images(&mut app.rendered, &app.picker, inner_area.width);
+        reencode_images(&mut app.rendered, &app.picker, text_area.width);
         app.search_matches = compute_search_matches(&app.rendered, &app.search_query);
         if app.current_match_idx >= app.search_matches.len() {
             app.current_match_idx = 0;
@@ -887,7 +978,7 @@ fn ui(f: &mut Frame, app: &mut TuiApp) {
     let max_scroll = total_rows.saturating_sub(content_height);
     let scroll = app.scroll_offset.min(max_scroll);
     app.viewport = ContentViewport {
-        area: inner_area,
+        area: text_area,
         scroll,
     };
 
@@ -909,15 +1000,17 @@ fn ui(f: &mut Frame, app: &mut TuiApp) {
     render_content_elements(
         f,
         inner_area,
+        gutter,
         &mut app.rendered,
         scroll,
-        content_height,
         &app.search_matches,
         app.current_match_idx,
     );
 
     // Bottom bar
-    let bar_text = if app.search_mode {
+    let bar_text = if app.goto_mode {
+        format!(" :{}  [Enter: go | Esc: close]", app.goto_input)
+    } else if app.search_mode {
         let match_info = if app.search_matches.is_empty() {
             if app.search_query.is_empty() {
                 String::new()
@@ -970,7 +1063,7 @@ fn ui(f: &mut Frame, app: &mut TuiApp) {
             height: 1,
         };
 
-        let bar_style = if app.search_mode {
+        let bar_style = if app.search_mode || app.goto_mode {
             Style::default()
                 .fg(Color::Yellow)
                 .bg(Color::Rgb(40, 40, 40))
@@ -987,13 +1080,21 @@ fn ui(f: &mut Frame, app: &mut TuiApp) {
 /// and renders visible text lines and images. Search matches are highlighted.
 fn render_content_elements(
     f: &mut Frame,
-    area: Rect,
+    inner: Rect,
+    gutter: u16,
     elements: &mut [ContentElement],
     scroll: usize,
-    content_height: usize,
     search_matches: &[usize],
     current_match: usize,
 ) {
+    // The height of the panel is the height of the area it is drawn in.
+    let content_height = inner.height as usize;
+    // The text starts after the gutter, and the numbers are drawn in it.
+    let area = Rect {
+        x: inner.x + gutter,
+        width: inner.width.saturating_sub(gutter),
+        ..inner
+    };
     let mut rows_skipped: usize = 0;
     let mut y_offset: u16 = 0;
     let available_height = content_height as u16;
@@ -1027,10 +1128,27 @@ fn render_content_elements(
                 let is_current =
                     is_match && search_matches.get(current_match) == Some(&current_absolute_row);
 
+                let mut first_row = true;
                 for line in text.lines.iter().skip(skip_within) {
                     if y_offset >= available_height {
                         break;
                     }
+                    // The number of the line of the file, on its first row.
+                    if gutter > 0 && first_row && text.number > 0 {
+                        let number = Rect {
+                            x: inner.x,
+                            y: area.y + y_offset,
+                            width: gutter.saturating_sub(1),
+                            height: 1,
+                        };
+                        f.render_widget(
+                            Paragraph::new(text.number.to_string())
+                                .right_aligned()
+                                .style(Style::default().fg(Color::DarkGray)),
+                            number,
+                        );
+                    }
+                    first_row = false;
                     let line_area = Rect {
                         x: area.x,
                         y: area.y + y_offset,
@@ -1315,7 +1433,9 @@ fn build_content_elements(
         match item {
             ParsedLine::Text(text) => {
                 elements.push(ContentElement::TextLine(WrappedText::with_links(
-                    text.line, text.urls,
+                    text.line,
+                    text.urls,
+                    text.number,
                 )));
             }
             ParsedLine::MermaidRef { source } => {
@@ -1582,12 +1702,21 @@ fn load_image_from_http(url: &str) -> Result<image::DynamicImage, Box<dyn std::e
 struct TextLine {
     line: Line<'static>,
     urls: Vec<Option<String>>,
+    /// The line of the source file this came from, 1-based.
+    ///
+    /// Zero when the line has no source of its own — a blank line the
+    /// renderer added, or an image pulled out of its paragraph.
+    number: usize,
 }
 
 impl TextLine {
     fn plain(line: Line<'static>) -> Self {
         let urls = vec![None; line.spans.len()];
-        Self { line, urls }
+        Self {
+            line,
+            urls,
+            number: 0,
+        }
     }
 }
 
@@ -1922,6 +2051,10 @@ impl BlockCtx {
 /// separate special cases.
 struct MdRenderer {
     out: Vec<ParsedLine>,
+    /// The line of the source file the block being rendered starts at.
+    ///
+    /// Zero when the block has no position of its own.
+    line: usize,
     /// Footnote definitions, rendered together at the end of the document as
     /// the HTML backends do, whatever their position in the source.
     footnotes: Vec<(String, Vec<ParsedLine>)>,
@@ -1933,6 +2066,7 @@ impl MdRenderer {
     fn new() -> Self {
         Self {
             out: Vec::new(),
+            line: 0,
             footnotes: Vec::new(),
         }
     }
@@ -1957,6 +2091,7 @@ impl MdRenderer {
         self.out.push(ParsedLine::Text(TextLine {
             line: Line::from(line),
             urls: line_urls,
+            number: self.line,
         }));
     }
 
@@ -1992,6 +2127,9 @@ impl MdRenderer {
     fn block<'a>(&mut self, node: &'a AstNode<'a>, ctx: BlockCtx) {
         use comrak::nodes::{ListType, NodeValue};
 
+        // The line the block starts at, so the reader can be told which line
+        // of the file a piece of text came from.
+        self.line = node.data.borrow().sourcepos.start.line;
         let value = node.data.borrow().value.clone();
         match value {
             NodeValue::Document => self.children(node, ctx),
@@ -2287,6 +2425,7 @@ impl MdRenderer {
                     self.out.push(ParsedLine::Text(TextLine {
                         line: Line::from(spans),
                         urls,
+                        number: self.line,
                     }));
                 }
                 self.out.extend(body);
@@ -2510,6 +2649,9 @@ mod tests {
             picker_queried: true,
             content_width: 0,
             content_height: 0,
+            line_numbers: false,
+            goto_mode: false,
+            goto_input: String::new(),
             viewport: ContentViewport::default(),
             scroll_offset: 0,
             toc_selected: 0,
@@ -2553,6 +2695,9 @@ mod tests {
             picker_queried: true,
             content_width: 0,
             content_height: 0,
+            line_numbers: false,
+            goto_mode: false,
+            goto_input: String::new(),
             viewport: ContentViewport::default(),
             scroll_offset: 0,
             toc_selected: 0,
@@ -2630,6 +2775,67 @@ mod tests {
             row += element.row_height();
         }
         panic!("the document holds no image");
+    }
+
+    #[test]
+    fn the_elements_know_their_line_in_the_source_file() {
+        let elements =
+            build_content_elements("# Title\n\nsome text\n", &PathBuf::from("t.md"), &None, 0);
+        let numbers: Vec<usize> = elements
+            .iter()
+            .filter_map(|element| match element {
+                ContentElement::TextLine(text) => Some(text.number),
+                _ => None,
+            })
+            .collect();
+
+        assert!(
+            numbers.contains(&1),
+            "the heading is on line 1: {numbers:?}"
+        );
+        assert!(numbers.contains(&3), "the text is on line 3: {numbers:?}");
+    }
+
+    #[test]
+    fn the_gutter_shows_the_line_numbers_of_the_file() {
+        let mut app = app_for_drawing("# Title\n\nsome text\n");
+        app.line_numbers = true;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(40, 10)).unwrap();
+        terminal.draw(|f| ui(f, &mut app)).unwrap();
+
+        // The numbers are the only digits on the screen, and they are muted.
+        let buffer = terminal.backend().buffer();
+        let digits: Vec<String> = (0..buffer.area.height)
+            .flat_map(|y| (0..buffer.area.width).map(move |x| (x, y)))
+            .filter(|(x, y)| buffer[(*x, *y)].fg == Color::DarkGray)
+            .map(|(x, y)| buffer[(x, y)].symbol().to_string())
+            .filter(|symbol| symbol.chars().all(|c| c.is_ascii_digit()))
+            .collect();
+        assert!(
+            digits.contains(&"1".to_string()),
+            "the gutter must show the line numbers: {digits:?}"
+        );
+    }
+
+    #[test]
+    fn a_line_number_jumps_to_that_line_of_the_file() {
+        let mut app = app_for_drawing("one\n\ntwo\n\nthree\n\nfour\n");
+        let key =
+            |code| crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
+
+        handle_key(&mut app, key(crossterm::event::KeyCode::Char(':')));
+        assert!(app.goto_mode, "the colon opens the prompt");
+
+        handle_key(&mut app, key(crossterm::event::KeyCode::Char('3')));
+        assert_eq!(app.goto_input, "3");
+
+        handle_key(&mut app, key(crossterm::event::KeyCode::Enter));
+        assert!(!app.goto_mode, "the prompt closes");
+        assert_eq!(
+            app.scroll_offset,
+            row_of_source_line(&app.rendered, 3).expect("line 3 is in the document"),
+            "the view lands on the line that was asked for"
+        );
     }
 
     #[test]
