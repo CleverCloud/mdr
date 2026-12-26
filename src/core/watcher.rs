@@ -2,6 +2,8 @@ use notify_debouncer_mini::{
     DebounceEventResult, DebouncedEventBatch, DebouncedEventKind, Debouncer, new_debouncer,
 };
 use std::path::Path;
+#[cfg(feature = "egui-backend")]
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
@@ -49,6 +51,73 @@ impl Watch {
             },
         )
     }
+}
+
+/// A watch on a directory, reporting the path of each file that changed.
+///
+/// The paths are the ones the operating system gave, canonical: the directory
+/// is canonicalised when the watch starts, so a file that changed is reported
+/// under the same name as the one that was listed.
+#[cfg(feature = "egui-backend")]
+pub struct DirWatch {
+    changes: Receiver<PathBuf>,
+    /// Held for its `Drop` alone: releasing it is what stops the watch.
+    _debouncer: Option<Debouncer<notify::RecommendedWatcher>>,
+}
+
+#[cfg(feature = "egui-backend")]
+impl DirWatch {
+    /// The path of each change, in the order they happened.
+    pub fn changes(&self) -> &Receiver<PathBuf> {
+        &self.changes
+    }
+}
+
+/// Start watching a directory for changes with 300ms debounce.
+///
+/// Only the Markdown files are reported: a directory of documents is what is
+/// watched, and the other files in it are none of the reader's business.
+///
+/// The returned [`DirWatch`] reports the path of each change on its channel
+/// and holds the watcher alive; drop it to stop watching.
+#[cfg(feature = "egui-backend")]
+pub fn watch_dir(path: &Path) -> Result<DirWatch, Box<dyn std::error::Error>> {
+    let (tx, rx) = mpsc::channel();
+    let dir = path.canonicalize()?;
+    let watched = dir.clone();
+
+    let mut debouncer = new_debouncer(
+        Duration::from_millis(300),
+        move |res: DebounceEventResult| {
+            if let Ok(DebouncedEventBatch::Events(events)) = res {
+                for event in &events {
+                    if event.kind == DebouncedEventKind::Any
+                        && event.path.starts_with(&watched)
+                        && is_markdown_file(&event.path)
+                    {
+                        let _ = tx.send(event.path.clone());
+                    }
+                }
+            }
+        },
+    )?;
+
+    debouncer
+        .watcher()
+        .watch(&dir, notify::RecursiveMode::NonRecursive)?;
+
+    Ok(DirWatch {
+        changes: rx,
+        _debouncer: Some(debouncer),
+    })
+}
+
+/// Whether `path` is a Markdown file.
+#[cfg(feature = "egui-backend")]
+fn is_markdown_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
 }
 
 /// Start watching a file for changes with 300ms debounce.

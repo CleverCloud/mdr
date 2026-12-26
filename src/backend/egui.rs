@@ -1269,9 +1269,23 @@ fn apply_style(ctx: &egui::Context) {
 }
 
 pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+    // A directory is browsed, not read: the first document in it is opened,
+    // and the sidebar lists them all.
+    let (root, files, dir_watch, file_path) = if file_path.is_dir() {
+        let files = crate::core::paths::markdown_files(&file_path);
+        let dir_watch = crate::core::watcher::watch_dir(&file_path).ok();
+        let first = files
+            .first()
+            .cloned()
+            .unwrap_or_else(|| file_path.join("README.md"));
+        (Some(file_path), files, dir_watch, first)
+    } else {
+        (None, Vec::new(), None, file_path)
+    };
     let canonical_file = std::fs::canonicalize(&file_path).unwrap_or_else(|_| {
         std::env::current_dir().map_or_else(|_| file_path.clone(), |cwd| cwd.join(&file_path))
     });
+
     // A piped document lives in a temp file; its images do not.
     let base_dir = crate::core::document_base_dir(&canonical_file);
     let raw_markdown = std::fs::read_to_string(&file_path)
@@ -1327,6 +1341,9 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                 focus_search: false,
                 content_width: crate::core::content_width(),
                 zoom: crate::core::zoom(),
+                root,
+                files,
+                dir_watch,
             }))
         }),
     )
@@ -1539,6 +1556,12 @@ struct MdrApp {
     content_width: Option<f32>,
     /// The factor the text is drawn at: 1.0 is the normal size.
     zoom: f32,
+    /// The directory being browsed, when mdr was pointed at one.
+    root: Option<PathBuf>,
+    /// The documents of that directory, as they are listed in the sidebar.
+    files: Vec<PathBuf>,
+    /// The watch on that directory, so a document added to it shows up.
+    dir_watch: Option<crate::core::watcher::DirWatch>,
 }
 
 impl eframe::App for MdrApp {
@@ -1684,6 +1707,26 @@ impl eframe::App for MdrApp {
         let has_preamble = self.has_preamble;
         let scroll_target = &mut self.scroll_to_section;
 
+        // The list of documents follows the directory: one added or removed
+        // shows up without a restart.
+        let mut list_changed = false;
+        if let Some(watch) = &self.dir_watch {
+            while watch.changes().try_recv().is_ok() {
+                list_changed = true;
+            }
+        }
+        if list_changed && let Some(root) = self.root.clone() {
+            self.files = crate::core::paths::markdown_files(&root);
+        }
+
+        // The files and the open one are taken before the panel borrows the
+        // application: clicking one opens it, which needs the application.
+        let files = self.files.clone();
+        let open_file = self.file_path.clone();
+        // The panel borrows the application, so the file a click asks for is
+        // taken out of it and opened once the panel is done.
+        let mut open_request: Option<PathBuf> = None;
+
         if self.toc_visible {
             egui::Panel::left("toc_panel")
                 .default_size(220.0)
@@ -1701,6 +1744,42 @@ impl eframe::App for MdrApp {
                     let colour = |c: style::Rgb| egui::Color32::from_rgb(c[0], c[1], c[2]);
                     let muted = colour(palette.muted);
                     let fg = colour(palette.fg);
+
+                    // The documents of the directory being browsed, when mdr
+                    // was pointed at one.
+                    if !files.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new("FILES")
+                                .size(BASE_FONT_SIZE * 0.75)
+                                .color(muted),
+                        );
+                        ui.separator();
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .max_height(240.0)
+                            .show(ui, |ui| {
+                                for file in &files {
+                                    let name = file
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_default();
+                                    let is_open = file == &open_file;
+                                    let mut text = egui::RichText::new(&name).color(if is_open {
+                                        fg
+                                    } else {
+                                        muted
+                                    });
+                                    if is_open {
+                                        text = text.strong();
+                                    }
+                                    if ui.link(text).clicked() {
+                                        open_request = Some(file.clone());
+                                    }
+                                }
+                            });
+                        ui.separator();
+                    }
 
                     // A small uppercase label, like the `web` sidebar — not a
                     // document heading. `ui.heading` resolves to the h1 size and
@@ -1753,6 +1832,12 @@ impl eframe::App for MdrApp {
                             }
                         });
                 });
+        }
+
+        // The document a click in the sidebar asked for.
+        if let Some(path) = open_request {
+            let ctx = root_ui.ctx().clone();
+            self.open_document(path, &ctx);
         }
 
         // Main content - render each section with scroll anchors
@@ -3662,6 +3747,9 @@ mod tests {
             focus_search: false,
             content_width: None,
             zoom: 1.0,
+            root: None,
+            files: Vec::new(),
+            dir_watch: None,
         }
     }
 
@@ -3682,6 +3770,53 @@ mod tests {
         assert!(
             narrow_width < wide_width,
             "the column did not shrink: {wide_width} at 800px, {narrow_width} at 400px"
+        );
+    }
+
+    /// The text drawn in one frame.
+    fn drawn_text(app: &mut MdrApp, ctx: &egui::Context, width: f32) -> String {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(width, 600.0),
+            )),
+            viewport_id: egui::ViewportId::ROOT,
+            ..Default::default()
+        };
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+        output.textures_delta.clear();
+
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Text(text) => Some(text.galley.job.text.to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn the_sidebar_lists_the_documents_of_the_directory() {
+        let mut app = probe_app();
+        app.root = Some(PathBuf::from("/tmp/docs"));
+        app.files = vec![
+            PathBuf::from("/tmp/docs/a.md"),
+            PathBuf::from("/tmp/docs/b.md"),
+        ];
+
+        let ctx = egui::Context::default();
+        let text = drawn_text(&mut app, &ctx, 800.0);
+
+        assert!(
+            text.contains("a.md"),
+            "the sidebar must list the documents of the directory: {text}"
+        );
+        assert!(
+            text.contains("b.md"),
+            "the sidebar must list the documents of the directory: {text}"
         );
     }
 

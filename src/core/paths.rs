@@ -45,6 +45,29 @@ fn is_project_root(dir: &Path) -> bool {
     MARKERS.iter().any(|m| dir.join(m).exists())
 }
 
+/// The Markdown files of `dir`, sorted by name.
+///
+/// Only the directory itself: a document tree is walked by the reader, not by
+/// mdr, and the files that are not documents are none of its business.
+#[cfg(feature = "egui-backend")]
+pub fn markdown_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown")
+                })
+        })
+        .collect();
+    files.sort();
+    files
+}
+
 /// Whether `candidate` may be read as an image for a document in `base_dir`.
 ///
 /// Both paths are canonicalised by the caller-visible behaviour of
@@ -59,6 +82,32 @@ pub fn is_within_image_root(candidate: &Path, base_dir: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    #[cfg(feature = "egui-backend")]
+    fn the_markdown_files_of_a_directory_are_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("b.md"), "# b").unwrap();
+        std::fs::write(dir.path().join("a.md"), "# a").unwrap();
+        std::fs::write(dir.path().join("c.markdown"), "# c").unwrap();
+        std::fs::write(dir.path().join("d.txt"), "not a document").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+
+        let names: Vec<String> = markdown_files(dir.path())
+            .iter()
+            .map(|path| {
+                path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            })
+            .collect();
+
+        assert_eq!(
+            names,
+            vec!["a.md", "b.md", "c.markdown"],
+            "the documents of the directory, sorted, and nothing else"
+        );
+    }
     use super::*;
 
     #[test]
