@@ -219,9 +219,16 @@ page is not recoloured once it is on screen.
 | `Tab` | Switch focus between TOC and content |
 | `Enter` | Navigate to selected TOC heading |
 | `/` | Open search |
+| `:` | Go to a line number |
+| `l` | Show or hide the line numbers |
 | `n` | Next search match |
 | `N` | Previous search match |
 | `t` | Switch between the light and dark theme |
+
+The line numbers, when `l` turns them on, are the lines of the file the
+document was read from — the number a paragraph starts at — and `:` jumps to
+one of them. The gutter takes a few columns, so the text is wrapped a little
+narrower while it is there.
 
 The terminal owns its own background, so `t` here switches the colours code
 blocks are highlighted in. Each block paints the theme's own background, so both
