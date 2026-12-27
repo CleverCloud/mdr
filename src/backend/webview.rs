@@ -2,7 +2,7 @@ use muda::{Menu, PredefinedMenuItem, Submenu};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder};
+use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder, EventLoopProxy};
 use tao::window::WindowBuilder;
 use wry::WebViewBuilder;
 
@@ -12,9 +12,11 @@ use crate::core::sanitize::sanitize_document_html;
 use crate::core::toc;
 use crate::vlog;
 
-/// Events the page can send back to the native event loop.
+/// Events sent to the native event loop, by the page or by the file watcher.
 enum UserEvent {
     Quit,
+    /// The watched file changed.
+    FileChanged,
     /// Scroll to a heading: `#anchor` links are handled natively instead of
     /// letting the window navigate (#55).
     ScrollToAnchor(String),
@@ -75,13 +77,13 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     let toc_entries = toc::extract_toc(&markdown_content);
     let full_html = build_html(&html_body, &toc_entries);
 
-    let watch = crate::core::watcher::watch_file(&file_path)?;
-
     let (icon_rgba, icon_w, icon_h) = crate::core::icon::load_icon_rgba();
 
     let event_loop: EventLoop<UserEvent> = EventLoopBuilder::with_user_event().build();
     let quit_proxy = event_loop.create_proxy();
     let nav_proxy = event_loop.create_proxy();
+    let watch_proxy = event_loop.create_proxy();
+    let watch = watch_document(&file_path, &watch_proxy)?;
 
     // The document currently on screen, shared with the navigation handler so
     // relative links keep resolving after another file has been opened.
@@ -222,7 +224,7 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                 watched_file.clone_from(&path);
                 // Assigning drops the watch on the document being left, so
                 // following links does not accumulate one watcher per document.
-                if let Ok(new_watch) = crate::core::watcher::watch_file(&path) {
+                if let Ok(new_watch) = watch_document(&path, &watch_proxy) {
                     watch = new_watch;
                 }
                 if let Ok(mut doc) = current_doc.lock() {
@@ -233,6 +235,17 @@ pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
             _ => {}
         }
     });
+}
+
+/// Watch `path`, waking the event loop on each change.
+fn watch_document(
+    path: &Path,
+    proxy: &EventLoopProxy<UserEvent>,
+) -> Result<crate::core::watcher::Watch, Box<dyn std::error::Error>> {
+    let proxy = proxy.clone();
+    crate::core::watcher::watch_file_and_wake(path, move || {
+        let _ = proxy.send_event(UserEvent::FileChanged);
+    })
 }
 
 /// The script that swaps the document shown by the page, used both by live
