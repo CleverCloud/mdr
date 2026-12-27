@@ -124,7 +124,16 @@ fn is_markdown_file(path: &Path) -> bool {
 ///
 /// The returned [`Watch`] signals every change on its channel and holds the
 /// watcher alive; drop it to stop watching.
+#[cfg(any(feature = "egui-backend", feature = "tui-backend", test))]
 pub fn watch_file(path: &Path) -> Result<Watch, Box<dyn std::error::Error>> {
+    watch_file_and_wake(path, || {})
+}
+
+/// [`watch_file`], calling `wake` after each signal.
+pub fn watch_file_and_wake(
+    path: &Path,
+    wake: impl Fn() + Send + 'static,
+) -> Result<Watch, Box<dyn std::error::Error>> {
     let (tx, rx) = mpsc::channel();
     let path = path.canonicalize()?;
     let watch_path = path.clone();
@@ -137,6 +146,7 @@ pub fn watch_file(path: &Path) -> Result<Watch, Box<dyn std::error::Error>> {
                     for event in &events {
                         if event.kind == DebouncedEventKind::Any && event.path == path {
                             let _ = tx.send(());
+                            wake();
                             return;
                         }
                     }
@@ -145,6 +155,7 @@ pub fn watch_file(path: &Path) -> Result<Watch, Box<dyn std::error::Error>> {
                 // finds nothing changed is cheaper than missing an edit.
                 Ok(DebouncedEventBatch::Rescan) => {
                     let _ = tx.send(());
+                    wake();
                 }
                 Ok(_) => {}
                 Err(_) => {}
